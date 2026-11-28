@@ -1,0 +1,321 @@
+"""Пользователь: баланс, кабинет заказчика, проверка подписки, бонус дня, вывод, пополнение."""
+
+from datetime import timedelta
+from html import escape
+
+from aiogram import Bot, F
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, LabeledPrice, Message
+
+from config import (
+    BONUS_REWARD,
+    FRAUD_SCORE,
+    MAX_TOPUP,
+    MIN_TOPUP,
+    REF_REWARD,
+    TOPUP_BONUS,
+    WITHDRAW_FEE_PERCENT,
+    WITHDRAW_MIN_REFS,
+    WITHDRAW_OPTIONS,
+    fmt,
+    hold_period,
+    topup_bonus,
+    utcnow,
+)
+from db_users import claim_bonus, get_user, register_user, withdraw_refs_missing
+from db_wallet import create_withdrawal, get_wallet, withdraw_fee
+from antifraud import current_risk
+from subscription import check_access
+from keyboards import (
+    BTN_BALANCE,
+    BTN_CABINET,
+    TOPUP_PRESETS,
+    btn,
+    cb_int,
+    edit_or_send,
+    kb,
+    main_menu,
+    menu_button,
+    subscribe_kb,
+)
+from admin_cards import send_withdrawal_card
+from user_start import TopupForm, WELCOME_TEXT, gate_callback, gate_message, try_credit, user_router
+from user_menu import withdraw_lock_line
+
+
+# ---------- Мой баланс ----------
+
+async def balance_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    wallet = await get_wallet(user_id)
+    lines = [
+        "💰 <b>Мой баланс</b>\n",
+        f"На балансе: <b>{fmt(wallet.balance)}⭐</b>",
+        f"✅ Можно вывести или потратить: <b>{fmt(max(wallet.available, 0))}⭐</b>",
+    ]
+    if wallet.hold:
+        lines.append(f"🔒 На проверке: {fmt(wallet.hold)}⭐ — станут доступны после {hold_period()}, "
+                     f"если не будет отписок")
+    if wallet.bonus > 0:
+        lines.append(f"🎁 Бонусные: {fmt(wallet.bonus)}⭐ — только на заказ заданий")
+    if wallet.pending:
+        lines.append(f"⏳ Ждут выплаты: {fmt(wallet.pending)}⭐")
+    lines.append(f"💸 Всего выведено: {fmt(wallet.withdrawn)}⭐")
+    have, missing = await withdraw_refs_missing(user_id)
+    if missing:
+        lines.append("\n" + withdraw_lock_line(have))
+    markup = kb(
+        [btn("💳 Пополнить", "topup", style="success"), btn("💸 Вывести", "withdraw", style="primary")],
+        [btn("🔄 Обновить", "balance")],
+    )
+    return "\n".join(lines), markup
+
+
+@user_router.message(menu_button(BTN_BALANCE))
+@user_router.message(Command("balance"))
+async def balance_screen(message: Message, bot: Bot, state: FSMContext) -> None:
+    await state.clear()
+    if not await gate_message(message, bot):
+        return
+    await register_user(message.from_user, None, was_member=True)
+    text_, markup = await balance_view(message.from_user.id)
+    await message.answer(text_, reply_markup=markup)
+
+
+@user_router.callback_query(F.data == "balance")
+async def balance_callback(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
+    await state.clear()
+    if not await gate_callback(call, bot):
+        return
+    text_, markup = await balance_view(call.from_user.id)
+    await call.answer("Обновлено ✅")
+    await edit_or_send(call, bot, text_, markup)
+
+
+async def cabinet_text(user_id: int) -> str:
+    wallet = await get_wallet(user_id)
+    hold_line = f"\n🔒 Из них на проверке: {fmt(wallet.hold)}⭐" if wallet.hold else ""
+    return (
+        "📢 <b>Продвижение</b>\n\n"
+        f"💰 На балансе: <b>{fmt(wallet.balance)}⭐</b>{hold_line}\n"
+        + (f"🎁 Бонусные: <b>{fmt(wallet.bonus)}⭐</b> — только на задания\n" if wallet.bonus > 0 else "")
+        + "\nПодписчики в канал или запуски бота — платишь только за результат."
+    )
+
+
+def cabinet_kb() -> InlineKeyboardMarkup:
+    return kb(
+        [btn("📋 Мои задания", "mytasks")],
+        [btn("➕ Новое задание", "newtask", style="primary")],
+        [btn("💳 Пополнить баланс", "topup", style="success")],
+    )
+
+
+@user_router.message(menu_button(BTN_CABINET))
+async def cabinet_screen(message: Message, bot: Bot, state: FSMContext) -> None:
+    await state.clear()
+    if not await gate_message(message, bot):
+        return
+    await register_user(message.from_user, None, was_member=True)
+    await message.answer(await cabinet_text(message.from_user.id), reply_markup=cabinet_kb())
+
+
+@user_router.callback_query(F.data == "cabinet")
+async def cabinet_callback(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
+    await state.clear()
+    await call.answer()
+    await edit_or_send(call, bot, await cabinet_text(call.from_user.id), cabinet_kb())
+
+
+# ---------- Проверка подписки ----------
+
+@user_router.callback_query(F.data == "check_sub")
+async def check_subscription(call: CallbackQuery, bot: Bot) -> None:
+    missing, verified = await check_access(bot, call.from_user.id, use_cache=False)
+    if missing:
+        await call.answer("Ты подписался не на все каналы 🙁\nПодпишись и нажми ещё раз.", show_alert=True)
+        if isinstance(call.message, Message):
+            try:
+                await call.message.edit_reply_markup(reply_markup=subscribe_kb(missing))
+            except TelegramAPIError:
+                pass
+        return
+
+    await register_user(call.from_user, None, was_member=True)  # на случай, если записи нет
+    if verified:
+        await try_credit(bot, call.from_user)
+    await call.answer("Подписка подтверждена ✅")
+    if isinstance(call.message, Message):
+        try:
+            await call.message.delete()
+        except TelegramAPIError:
+            pass
+    await bot.send_message(
+        call.from_user.id,
+        WELCOME_TEXT.format(name=escape(call.from_user.first_name or "друг"), ref=fmt(REF_REWARD)),
+        reply_markup=main_menu(),
+    )
+
+
+# ---------- Ежедневный бонус ----------
+
+@user_router.callback_query(F.data == "bonus_claim")
+async def bonus_claim(call: CallbackQuery, bot: Bot) -> None:
+    if not await gate_callback(call, bot):
+        return
+    if BONUS_REWARD <= 0:
+        await call.answer("Бонус сейчас выключен")
+        return
+    user = await get_user(call.from_user.id)
+    if user is None:
+        await call.answer("Нажми /start")
+        return
+    if FRAUD_SCORE > 0 and await current_risk(bot, call.from_user) >= FRAUD_SCORE:
+        await call.answer("🚫 Бонус недоступен: аккаунт похож на накрутку. Если это ошибка — напиши администратору.",
+                          show_alert=True)
+        return
+    if user.bonus_at and user.bonus_at > utcnow() - timedelta(hours=24):
+        left = user.bonus_at + timedelta(hours=24) - utcnow()
+        hours, minutes = int(left.total_seconds() // 3600), int(left.total_seconds() % 3600 // 60)
+        await call.answer(f"Следующий бонус через {hours} ч {minutes} мин ⏳", show_alert=True)
+        return
+
+    # Настоящая проверка: читаем описание профиля через getChat
+    try:
+        chat = await bot.get_chat(call.from_user.id)
+        bio = chat.bio or ""
+    except TelegramAPIError:
+        bio = ""
+    me = await bot.me()
+    needle = f"t.me/{me.username}?start=ref_{call.from_user.id}".lower()
+    if needle not in bio.lower():
+        await call.answer(
+            "Ссылка не найдена в описании профиля 🙁\n\n"
+            "Добавь её в Настройки → «О себе» и нажми ещё раз. "
+            "Если «О себе» скрыто настройками приватности, бот его не видит.",
+            show_alert=True,
+        )
+        return
+
+    if await claim_bonus(call.from_user.id):
+        await call.answer(f"+{fmt(BONUS_REWARD)}⭐ начислено!", show_alert=True)
+        await edit_or_send(call, bot, f"💎 Бонус получен: <b>+{fmt(BONUS_REWARD)}⭐</b>\n"
+                                      f"Возвращайся завтра — и не убирай ссылку из профиля 😉")
+    else:
+        await call.answer("Бонус уже получен, возвращайся завтра ⏳", show_alert=True)
+
+
+# ---------- Вывод звёзд ----------
+
+@user_router.callback_query(F.data.startswith("wd:"))
+async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
+    if not await gate_callback(call, bot):
+        return
+    amount = cb_int(call.data)
+    if amount not in WITHDRAW_OPTIONS:
+        await call.answer("Эта сумма больше недоступна")
+        return
+    have, missing = await withdraw_refs_missing(call.from_user.id)
+    if missing:
+        await call.answer(f"🔒 Вывод откроется после {WITHDRAW_MIN_REFS} засчитанных друзей. "
+                          f"Сейчас: {have}/{WITHDRAW_MIN_REFS}", show_alert=True)
+        return
+    withdrawal, reason = await create_withdrawal(call.from_user.id, amount * 100)
+    if reason == "pending":
+        await call.answer("У тебя уже есть заявка в обработке. Дождись её 🙂", show_alert=True)
+        return
+    if reason == "no_money":
+        wallet = await get_wallet(call.from_user.id)
+        total = amount * 100 + withdraw_fee(amount * 100)
+        need = f"Нужно {fmt(total)}⭐ (с комиссией {WITHDRAW_FEE_PERCENT}%). " if WITHDRAW_FEE_PERCENT else ""
+        await call.answer(f"Недостаточно звёзд. {need}Доступно к выводу: {fmt(max(wallet.available, 0))}⭐",
+                          show_alert=True)
+        return
+
+    await call.answer("Заявка создана ✅")
+    fee_note = f"\nС баланса списано {fmt(withdrawal.amount + withdrawal.fee)}⭐ (комиссия {fmt(withdrawal.fee)}⭐)." \
+        if withdrawal.fee else ""
+    await edit_or_send(
+        call, bot,
+        f"✅ Заявка <b>#{withdrawal.id}</b> на <b>{amount}⭐</b> создана.{fee_note}\n"
+        f"Звёзды отправим после проверки — я пришлю уведомление.",
+    )
+    await send_withdrawal_card(bot, withdrawal)
+
+
+# ---------- Пополнение баланса (Telegram Stars) ----------
+
+def topup_bonus_text() -> str:
+    if not TOPUP_BONUS:
+        return ""
+    lines = "\n".join(f"от {min_stars}⭐ — <b>+{pct}%</b>" for min_stars, pct in TOPUP_BONUS)
+    return f"🎁 <b>Бонус к пополнению</b> (на задания):\n{lines}\n\n"
+
+
+def topup_kb() -> InlineKeyboardMarkup:
+    presets = [amount for amount in TOPUP_PRESETS if MIN_TOPUP <= amount <= MAX_TOPUP] or [MIN_TOPUP]
+    buttons = [btn(f"{amount}⭐" + (f" +{fmt(topup_bonus(amount))}🎁" if topup_bonus(amount) else ""),
+                   f"topup:{amount}") for amount in presets]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    return kb(*rows, [btn("✏️ Другая сумма", "topup_custom")], [btn("❌ Отмена", "topup_cancel", style="danger")])
+
+
+@user_router.callback_query(F.data == "topup")
+async def topup_screen(call: CallbackQuery, bot: Bot) -> None:
+    await call.answer()
+    wallet = await get_wallet(call.from_user.id)
+    await edit_or_send(
+        call, bot,
+        "💳 <b>Пополнить баланс</b>\n\n"
+        f"Сейчас: <b>{fmt(wallet.balance)}⭐</b> · минимум <b>{MIN_TOPUP}⭐</b> · зачисление сразу\n\n"
+        f"{topup_bonus_text()}"
+        "Сколько добавить? 👇",
+        topup_kb(),
+    )
+
+
+async def send_topup_invoice(bot: Bot, user_id: int, amount: int) -> None:
+    await bot.send_invoice(
+        chat_id=user_id,
+        title=f"Баланс +{amount}⭐",
+        description=f"{amount}⭐ поступят на твой баланс в боте сразу после оплаты."
+                    + (f" Бонус: +{fmt(topup_bonus(amount))}⭐ на задания." if topup_bonus(amount) else ""),
+        payload=f"topup:{amount}",
+        provider_token="",  # для Telegram Stars платёжный токен не нужен
+        currency="XTR",
+        prices=[LabeledPrice(label=f"{amount}⭐", amount=amount)],
+        reply_markup=kb(
+            [btn(f"Оплатить {amount}⭐", pay=True)],
+            [btn("❌ Отмена", "topup_cancel", style="danger")],
+        ),
+    )
+
+
+@user_router.callback_query(F.data.startswith("topup:"))
+async def topup_preset(call: CallbackQuery, bot: Bot) -> None:
+    amount = cb_int(call.data)
+    if amount is None or not MIN_TOPUP <= amount <= MAX_TOPUP:
+        await call.answer("Эта сумма недоступна")
+        return
+    await call.answer()
+    await send_topup_invoice(bot, call.from_user.id, amount)
+
+
+@user_router.callback_query(F.data == "topup_custom")
+async def topup_custom(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
+    await state.set_state(TopupForm.amount)
+    await call.answer()
+    await bot.send_message(call.from_user.id,
+                           f"✏️ Напиши сумму пополнения — от {MIN_TOPUP} до {MAX_TOPUP}⭐.\nОтмена: /cancel")
+
+
+@user_router.callback_query(F.data == "topup_cancel")
+async def topup_cancel(call: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await call.answer("Отменено")
+    if isinstance(call.message, Message):
+        try:
+            await call.message.delete()
+        except TelegramAPIError:
+            pass
