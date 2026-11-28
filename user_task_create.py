@@ -9,7 +9,7 @@ from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message, MessageOriginChannel, MessageOriginUser
+from aiogram.types import CallbackQuery, Message, MessageOriginChannel, MessageOriginUser
 
 from config import (
     ADMIN_IDS,
@@ -29,7 +29,7 @@ from db_wallet import get_wallet
 from db_tasks import DoneResult, complete_task, find_bot_task
 from antifraud import task_speed_problem
 from db_games import get_bot_info
-from keyboards import BTN_INFO, btn, kb, menu_button, task_kind_name
+from keyboards import BTN_INFO, btn, kb, menu_button, task_kind_name, edit_or_send
 from task_view import show_task
 from user_start import TaskForm, TopupForm, gate_message, try_credit, user_router
 from user_menu import tops_kb
@@ -220,12 +220,9 @@ async def bot_task_forward(message: Message, bot: Bot) -> None:
 
 # ---------- Информация ----------
 
-@user_router.message(menu_button(BTN_INFO))
-@user_router.message(Command("info"))
-async def info_screen(message: Message, state: FSMContext) -> None:
-    await state.clear()
+async def get_info_text() -> str:
     start, users, paid = await get_bot_info()
-    await message.answer(
+    return (
         "ℹ️ <b>Информация</b>\n\n"
         f"🚀 Старт бота: <b>{start.strftime('%d.%m.%Y') if start else '—'}</b>\n"
         f"👥 Всего пользователей: <b>{users}</b>\n"
@@ -233,6 +230,18 @@ async def info_screen(message: Message, state: FSMContext) -> None:
         + (f"💸 Канал выплат — {escape(PAYOUTS_URL)}\n" if PAYOUTS_URL else "")
         + (f"💬 Чат бота — {escape(CHAT_URL)}\n" if CHAT_URL else "")
         + ("\n" if PAYOUTS_URL or CHAT_URL else "")
-        + "Правила — /terms",
-        reply_markup=tops_kb(),
+        + "Правила — /terms"
     )
+
+
+@user_router.message(menu_button(BTN_INFO))
+@user_router.message(Command("info"))
+async def info_screen(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(await get_info_text(), reply_markup=tops_kb())
+
+
+@user_router.callback_query(F.data == "info")
+async def info_callback(call: CallbackQuery, bot: Bot) -> None:
+    await call.answer()
+    await edit_or_send(call, bot, await get_info_text(), tops_kb())

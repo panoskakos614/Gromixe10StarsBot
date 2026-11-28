@@ -35,6 +35,7 @@ from keyboards import (
     BTN_EARN,
     BTN_TASKS,
     BTN_WITHDRAW,
+    BTN_BACK,
     OLD_BTN_LINK,
     OLD_BTN_STATS,
     OLD_BTN_TOP,
@@ -118,9 +119,14 @@ TOP_KINDS = {
 }
 
 
-def tops_kb() -> InlineKeyboardMarkup:
-    return kb([btn(TOP_KINDS["bal"], "top:bal")],
-              [btn(TOP_KINDS["ref"], "top:ref"), btn(TOP_KINDS["earn"], "top:earn")])
+def tops_kb(back: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [btn(TOP_KINDS["bal"], "top:bal")],
+        [btn(TOP_KINDS["ref"], "top:ref"), btn(TOP_KINDS["earn"], "top:earn")]
+    ]
+    if back:
+        rows.append([btn(BTN_BACK, "info", style="danger")])
+    return kb(*rows)
 
 
 async def top_text(kind: str, user_id: int) -> str:
@@ -157,7 +163,7 @@ async def top_referrers(message: Message, bot: Bot, state: FSMContext) -> None:
     await state.clear()
     if not await gate_message(message, bot):
         return
-    await message.answer(await top_text("ref", message.from_user.id), reply_markup=tops_kb())
+    await message.answer(await top_text("ref", message.from_user.id), reply_markup=tops_kb(back=True))
 
 
 @user_router.callback_query(F.data == "top")
@@ -166,10 +172,11 @@ async def top_callback(call: CallbackQuery, bot: Bot) -> None:
     await call.answer()
     kind = (call.data or "").partition(":")[2] or "ref"
     text_ = await top_text(kind, call.from_user.id)
+    markup = tops_kb(back=True)
     if call.data == "top":   # старая кнопка — новым сообщением
-        await bot.send_message(call.from_user.id, text_, reply_markup=tops_kb())
+        await bot.send_message(call.from_user.id, text_, reply_markup=markup)
     else:
-        await edit_or_send(call, bot, text_, tops_kb())
+        await edit_or_send(call, bot, text_, markup)
 
 
 @user_router.message(menu_button(BTN_TASKS))
