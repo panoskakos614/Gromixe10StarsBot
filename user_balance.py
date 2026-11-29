@@ -47,6 +47,7 @@ from keyboards import (
     main_menu,
     menu_button,
     subscribe_kb,
+    BANNER_URL,
 )
 from admin_cards import send_withdrawal_card
 from user_start import TopupForm, WELCOME_TEXT, gate_callback, gate_message, try_credit, user_router
@@ -57,17 +58,17 @@ from user_start import TopupForm, WELCOME_TEXT, gate_callback, gate_message, try
 async def balance_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     wallet = await get_wallet(user_id)
     lines = [
-        "💰 <b>Мой баланс</b>\n",
-        f"На балансе: <b>{fmt(wallet.balance)}⭐</b>",
-        f"✅ Можно вывести или потратить: <b>{fmt(max(wallet.available, 0))}⭐</b>",
+        "💰 <b>ФИНАНСОВЫЙ БАЛАНС</b>\n",
+        f"Доступно: <b>{fmt(wallet.balance)}⭐</b>",
+        f"✅ К выводу/трате: <b>{fmt(max(wallet.available, 0))}⭐</b>",
     ]
     if wallet.hold:
-        lines.append(f"🔒 На проверке: {fmt(wallet.hold)}⭐ — станут доступны после {hold_period()}, "
+        lines.append(f"🔒 На проверке: {fmt(wallet.hold)}⭐ — разблокируются через {hold_period()}, "
                      f"если не будет отписок")
     if wallet.bonus > 0:
         lines.append(f"🎁 Бонусные: {fmt(wallet.bonus)}⭐ — только на заказ заданий")
     if wallet.pending:
-        lines.append(f"⏳ Ждут выплаты: {fmt(wallet.pending)}⭐")
+        lines.append(f"⏳ В обработке: {fmt(wallet.pending)}⭐")
     lines.append(f"💸 Всего выведено: {fmt(wallet.withdrawn)}⭐")
     markup = kb(
         [btn("💳 Пополнить", "topup", style="success"), btn("💸 Вывести", "withdraw", style="primary")],
@@ -84,7 +85,10 @@ async def balance_screen(message: Message, bot: Bot, state: FSMContext) -> None:
         return
     await register_user(message.from_user, None, was_member=True)
     text_, markup = await balance_view(message.from_user.id)
-    await message.answer(text_, reply_markup=markup)
+    if BANNER_URL:
+        await message.answer_photo(photo=BANNER_URL, caption=text_, reply_markup=markup)
+    else:
+        await message.answer(text_, reply_markup=markup)
 
 
 @user_router.callback_query(F.data == "balance")
@@ -94,17 +98,17 @@ async def balance_callback(call: CallbackQuery, bot: Bot, state: FSMContext) -> 
         return
     text_, markup = await balance_view(call.from_user.id)
     await call.answer("Обновлено ✅")
-    await edit_or_send(call, bot, text_, markup)
+    await edit_or_send(call, bot, text_, markup, photo_url=BANNER_URL)
 
 
 async def cabinet_text(user_id: int) -> str:
     wallet = await get_wallet(user_id)
     hold_line = f"\n🔒 Из них на проверке: {fmt(wallet.hold)}⭐" if wallet.hold else ""
     return (
-        "📢 <b>Продвижение</b>\n\n"
-        f"💰 На балансе: <b>{fmt(wallet.balance)}⭐</b>{hold_line}\n"
+        "📢 <b>ПРОДВИЖЕНИЕ</b>\n\n"
+        f"💰 Баланс: <b>{fmt(wallet.balance)}⭐</b>{hold_line}\n"
         + (f"🎁 Бонусные: <b>{fmt(wallet.bonus)}⭐</b> — только на задания\n" if wallet.bonus > 0 else "")
-        + "\nПодписчики в канал или запуски бота — платишь только за результат."
+        + "\nПодписчики в канал или запуски бота — оплата за результат."
     )
 
 
@@ -122,14 +126,19 @@ async def cabinet_screen(message: Message, bot: Bot, state: FSMContext) -> None:
     if not await gate_message(message, bot):
         return
     await register_user(message.from_user, None, was_member=True)
-    await message.answer(await cabinet_text(message.from_user.id), reply_markup=cabinet_kb())
+    text = await cabinet_text(message.from_user.id)
+    if BANNER_URL:
+        await message.answer_photo(photo=BANNER_URL, caption=text, reply_markup=cabinet_kb())
+    else:
+        await message.answer(text, reply_markup=cabinet_kb())
 
 
 @user_router.callback_query(F.data == "cabinet")
 async def cabinet_callback(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
     await state.clear()
     await call.answer()
-    await edit_or_send(call, bot, await cabinet_text(call.from_user.id), cabinet_kb())
+    text = await cabinet_text(call.from_user.id)
+    await edit_or_send(call, bot, text, cabinet_kb(), photo_url=BANNER_URL)
 
 
 # ---------- Проверка подписки ----------
@@ -146,20 +155,21 @@ async def check_subscription(call: CallbackQuery, bot: Bot) -> None:
                 pass
         return
 
-    await register_user(call.from_user, None, was_member=True)  # на случай, если записи нет
+    await register_user(call.from_user, None, was_member=True)
     if verified:
         await try_credit(bot, call.from_user)
-    await call.answer("Подписка подтверждена ✅")
+    await call.answer("Доступ разрешён ✅")
     if isinstance(call.message, Message):
         try:
             await call.message.delete()
         except TelegramAPIError:
             pass
-    await bot.send_message(
-        call.from_user.id,
-        WELCOME_TEXT.format(name=escape(call.from_user.first_name or "друг"), ref=fmt(REF_REWARD)),
-        reply_markup=main_menu(),
-    )
+    
+    text = WELCOME_TEXT.format(name=escape(call.from_user.first_name or "друг"), ref=fmt(REF_REWARD))
+    if BANNER_URL:
+        await bot.send_photo(call.from_user.id, photo=BANNER_URL, caption=text, reply_markup=main_menu())
+    else:
+        await bot.send_message(call.from_user.id, text, reply_markup=main_menu())
 
 
 # ---------- Ежедневный бонус ----------
@@ -176,7 +186,7 @@ async def bonus_claim(call: CallbackQuery, bot: Bot) -> None:
         await call.answer("Нажми /start")
         return
     if FRAUD_SCORE > 0 and await current_risk(bot, call.from_user) >= FRAUD_SCORE:
-        await call.answer("🚫 Бонус недоступен: аккаунт похож на накрутку. Если это ошибка — напиши администратору.",
+        await call.answer("🚫 Бонус недоступен: аккаунт не прошёл проверку. Если это ошибка — напиши в поддержку.",
                           show_alert=True)
         return
     if user.bonus_at and user.bonus_at > utcnow() - timedelta(hours=24):
@@ -318,14 +328,14 @@ def topup_kb() -> InlineKeyboardMarkup:
 async def topup_screen(call: CallbackQuery, bot: Bot) -> None:
     await call.answer()
     wallet = await get_wallet(call.from_user.id)
-    await edit_or_send(
-        call, bot,
-        "💳 <b>Пополнить баланс</b>\n\n"
-        f"Сейчас: <b>{fmt(wallet.balance)}⭐</b> · минимум <b>{MIN_TOPUP}⭐</b> · зачисление сразу\n\n"
+    
+    text = (
+        "💳 <b>ПОПОЛНЕНИЕ БАЛАНСА</b>\n\n"
+        f"Текущий баланс: <b>{fmt(wallet.balance)}⭐</b> · минимум <b>{MIN_TOPUP}⭐</b> · зачисление сразу\n\n"
         f"{topup_bonus_text()}"
-        "Сколько добавить? 👇",
-        topup_kb(),
+        "Выбери сумму для пополнения 👇"
     )
+    await edit_or_send(call, bot, text, topup_kb(), photo_url=BANNER_URL)
 
 
 async def send_topup_invoice(bot: Bot, user_id: int, amount: int) -> None:
