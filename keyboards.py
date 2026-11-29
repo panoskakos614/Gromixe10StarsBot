@@ -15,7 +15,6 @@ from aiogram.types import (
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
-    InputMediaPhoto,
     User as TgUser,
 )
 
@@ -27,18 +26,15 @@ from subscription import Channel
 # =====================================================================
 # КЛАВИАТУРЫ И ТЕКСТЫ
 # =====================================================================
-# ВСТАВЬТЕ ВАШ FILE_ID ИЛИ ССЫЛКУ НА БАННЕР GROMIX10 НИЖЕ В КАВЫЧКИ:
-BANNER_URL = "ВАШ_FILE_ID_ИЛИ_ССЫЛКА_ЗДЕСЬ"
 
-BTN_EARN = "🔗 Рефералы"
+BTN_EARN = "⭐ Заработать"
 BTN_TASKS = "🎯 Задания"
-BTN_BONUS = "💎 Бонус"
-BTN_WITHDRAW = "💸 Вывод Stars"   # в меню больше нет (вывод — из «💰 Мой баланс»), но старые клавиатуры работают
-BTN_CABINET = "📢 Заказать"
-BTN_BALANCE = "💰 Баланс"
+BTN_BONUS = "💎 Бонус дня"
+BTN_WITHDRAW = "💸 Вывод звёзд"   # в меню больше нет (вывод — из «💰 Мой баланс»), но старые клавиатуры работают
+BTN_CABINET = "📢 Заказать подписчиков"
+BTN_BALANCE = "💰 Мой баланс"
 BTN_GAMES = "🎮 Игры"
-BTN_INFO = "ℹ️ Инфо"
-BTN_BACK = "🔙 Назад"
+BTN_INFO = "ℹ️ Информация"
 # Кнопки из прошлой версии бота — чтобы старые клавиатуры у пользователей продолжали работать
 OLD_BTN_LINK, OLD_BTN_STATS, OLD_BTN_TOP = "🔗 Моя ссылка", "📊 Моя статистика", "🏆 Топ рефоводов"
 
@@ -62,8 +58,8 @@ def is_menu_text(text_: str | None) -> bool:
 TOPUP_PRESETS = [50, 100, 250, 500, 1000]
 
 SUBSCRIBE_TEXT = (
-    "🔒 <b>ДОСТУП ЗАКРЫТ</b>\n\n"
-    "Подпишись на каналы из списка ниже и нажми «✅ Проверить»."
+    "🔒 <b>Доступ к боту открывается после подписки</b>\n\n"
+    "Подпишись на каналы из списка, а потом нажми «✅ Проверить подписку»."
 )
 
 
@@ -101,7 +97,7 @@ def subscribe_kb(channels: list[Channel]) -> InlineKeyboardMarkup:
 
 
 def share_url(link: str) -> str:
-    return f"https://t.me/share/url?url={quote(link)}&text={quote('Забирай звёзды в GROMIX10 STARS BOT 👇')}"
+    return f"https://t.me/share/url?url={quote(link)}&text={quote('Забирай звёзды в этом боте 👇')}"
 
 
 def user_title(username: str | None, first_name: str | None, user_id: int) -> str:
@@ -128,37 +124,18 @@ async def ref_link(bot: Bot, user_id: int) -> str:
 
 
 async def edit_or_send(call: CallbackQuery, bot: Bot, text_: str,
-                       reply_markup: InlineKeyboardMarkup | None = None,
-                       photo_url: str | None = None) -> None:
+                       reply_markup: InlineKeyboardMarkup | None = None) -> None:
     """Меняет текст сообщения с кнопками, а если не выйдет — присылает новое."""
-    if isinstance(call.message, Message):
+    if isinstance(call.message, Message) and call.message.text is not None:
         try:
-            if photo_url:
-                # Если есть фото, меняем media (фото + текст)
-                await call.message.edit_media(
-                    media=InputMediaPhoto(media=photo_url, caption=text_),
-                    reply_markup=reply_markup
-                )
-            elif call.message.text is not None:
-                # Если это просто текст
-                await call.message.edit_text(text_, reply_markup=reply_markup)
-            elif call.message.caption is not None:
-                # Если это фото без медиа (например, старое сообщение)
-                await call.message.edit_caption(caption=text_, reply_markup=reply_markup)
-            else:
-                raise TelegramBadRequest(method="", message="unknown")
+            await call.message.edit_text(text_, reply_markup=reply_markup)
             return
         except TelegramBadRequest as e:
             if "not modified" in str(e):
                 return
         except TelegramAPIError:
             pass
-    
-    # Если редактирование не удалось, отправляем новое
-    if photo_url:
-        await bot.send_photo(call.from_user.id, photo=photo_url, caption=text_, reply_markup=reply_markup)
-    else:
-        await bot.send_message(call.from_user.id, text_, reply_markup=reply_markup)
+    await bot.send_message(call.from_user.id, text_, reply_markup=reply_markup)
 
 
 def cb_int(data: str | None) -> int | None:
