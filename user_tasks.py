@@ -22,7 +22,7 @@ from db_tasks import (
 )
 from antifraud import task_speed_problem
 from subscription import bot_is_admin, member_status
-from keyboards import btn, cb_int, edit_or_send, kb, task_kind_name, BANNER_URL
+from keyboards import btn, cb_int, edit_or_send, kb, task_kind_name
 from task_view import show_task
 from admin_cards import send_moderation_card
 from user_start import TaskForm, gate_callback, try_credit, user_router
@@ -87,22 +87,21 @@ async def my_tasks(call: CallbackQuery, bot: Bot) -> None:
     await call.answer()
     tasks = await list_user_tasks(call.from_user.id)
     legend = (
-        "📋 <b>МОИ ЗАДАНИЯ</b>\n\n"
+        "📋 <b>Мои задания</b>\n\n"
         "Статусы: ✅ готово · 🔥 идёт · ⏸ пауза · ⏳ проверка · ⛔ отменено · ⚠️ не прошло проверку\n\n"
     )
     if not tasks:
         await edit_or_send(call, bot, legend + "Заданий пока нет — создай первое!",
-                           kb([btn("➕ Новое задание", "newtask", style="primary")], [btn("↩️ Назад", "cabinet")]),
-                           photo_url=BANNER_URL)
+                           kb([btn("➕ Новое задание", "newtask", style="primary")], [btn("↩️ Назад", "cabinet")]))
         return
     rows = [[btn(f"{TASK_EMOJI.get(t.status, '•')} #{t.id} {t.title[:22]} — {t.done_count}/{t.quantity}",
                  f"mytask:{t.id}")] for t in tasks]
-    await edit_or_send(call, bot, legend + "Выбери задание 👇", kb(*rows, [btn("↩️ Назад", "cabinet")]), photo_url=BANNER_URL)
+    await edit_or_send(call, bot, legend + "Выбери задание 👇", kb(*rows, [btn("↩️ Назад", "cabinet")]))
 
 
 def my_task_view(task: Task) -> tuple[str, InlineKeyboardMarkup]:
     text_ = (
-        f"{TASK_EMOJI.get(task.status, '•')} <b>ЗАДАНИЕ #{task.id}</b>\n\n"
+        f"{TASK_EMOJI.get(task.status, '•')} <b>Задание #{task.id}</b>\n\n"
         f"Тип: {task_kind_name(task.kind)}\n"
         f"Цель: <a href=\"{escape(task.url)}\">{escape(task.title)}</a>\n"
         f"Выполнено: <b>{task.done_count} из {task.quantity}</b>\n"
@@ -188,20 +187,19 @@ async def my_task_cancel(call: CallbackQuery, bot: Bot) -> None:
 async def new_task_menu(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
     await state.clear()
     await call.answer()
-    
-    text = (
-        "➕ <b>НОВАЯ ЗАДАЧА</b>\n\n"
-        "Пользователи системы выполнят твоё задание за награду, а ты платишь только за результат.\n\n"
+    await edit_or_send(
+        call, bot,
+        "➕ <b>Новое задание</b>\n\n"
+        "Пользователи бота выполнят твоё задание за награду, а ты платишь только за результат.\n\n"
         f"🤖 <b>Запуски бота</b> — {fmt(BOT_TASK_PRICE)}⭐ за каждого нового пользователя\n"
         f"👥 <b>Подписчики канала</b> — {fmt(SUB_TASK_PRICE)}⭐ за каждого подписчика\n\n"
-        "Что продвигаем? 👇"
+        "Что продвигаем? 👇",
+        kb(
+            [btn("🤖 Запуски бота", "newtask:bot", style="primary")],
+            [btn("👥 Подписчики канала", "newtask:channel", style="primary")],
+            [btn("↩️ Назад", "cabinet")],
+        ),
     )
-    markup = kb(
-        [btn("🤖 Запуски бота", "newtask:bot", style="primary")],
-        [btn("👥 Подписчики канала", "newtask:channel", style="primary")],
-        [btn("↩️ Назад", "cabinet")],
-    )
-    await edit_or_send(call, bot, text, markup, photo_url=BANNER_URL)
 
 
 @user_router.callback_query(F.data == "newtask:channel")
@@ -211,7 +209,7 @@ async def new_task_channel(call: CallbackQuery, bot: Bot, state: FSMContext) -> 
     me = await bot.me()
     await bot.send_message(
         call.from_user.id,
-        "👥 <b>ПОДПИСЧИКИ КАНАЛА</b>\n\n"
+        "👥 <b>Подписчики канала</b>\n\n"
         f"1️⃣ Добавь бота @{me.username} в администраторы своего канала. Права можно минимальные; "
         "если канал приватный — включи «Пригласительные ссылки».\n"
         "2️⃣ Перешли сюда любой пост из канала или пришли его @username.\n\n"
@@ -225,7 +223,7 @@ async def new_task_bot(call: CallbackQuery, bot: Bot, state: FSMContext) -> None
     await call.answer()
     await bot.send_message(
         call.from_user.id,
-        "🤖 <b>ЗАПУСКИ БОТА</b>\n\n"
+        "🤖 <b>Запуски бота</b>\n\n"
         "Пришли ссылку на своего бота (например https://t.me/my_bot или https://t.me/my_bot?start=promo) "
         "или его @username.\n\n"
         "Исполнитель запустит бота и перешлёт сюда сообщение от него — так бот проверит, что запуск был.\n\n"

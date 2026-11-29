@@ -54,8 +54,7 @@ async def admin_menu_kb() -> InlineKeyboardMarkup:
         [btn("📈 Статистика", "adm_stats"), btn("📣 Рассылка", "adm_broadcast")],
         [btn(f"🛂 Модерация ({stats.moderation_tasks})", "adm_mod"), btn(f"💸 Выводы ({wd_count})", "adm_wd")],
         [btn("📢 Каналы ОП", "adm_channels"), btn("💰 Балансы", "adm_money")],
-        [btn("🎟 Чеки", "adm_checks"), btn("📄 Выгрузка CSV", "adm_export")],
-        [btn("🚫 Бан / разбан", "adm_ban")],
+        [btn("📄 Выгрузка CSV", "adm_export"), btn("🚫 Бан / разбан", "adm_ban")],
         [btn("📊 Экономика", "adm_econ", style="success"), btn("✨ Премиум-эмодзи", "adm_emoji")],
         [btn("⚡ Скорость бота", "adm_ping")],
     )
