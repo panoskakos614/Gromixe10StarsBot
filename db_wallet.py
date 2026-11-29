@@ -1,5 +1,6 @@
-"""База данных: кошелёк, пополнения через Stars, заявки на вывод."""
+"""База данных: кошелёк, пополнения через Stars, заявки на вывод, чеки."""
 
+import secrets
 from dataclasses import dataclass
 
 from sqlalchemy import func, select, update
@@ -9,6 +10,7 @@ from config import WITHDRAW_FEE_PERCENT, topup_bonus, utcnow
 from db_models import (
     A_DONE,
     Payment,
+    PromoCode,
     REF_HOLD,
     Session,
     TaskAction,
@@ -165,4 +167,51 @@ async def pending_withdrawals(limit: int = 10) -> list[Withdrawal]:
         rows = await session.scalars(
             select(Withdrawal).where(Withdrawal.status == W_PENDING).order_by(Withdrawal.id).limit(limit)
         )
+        return list(rows)
+
+
+# ---------- Чеки ----------
+
+async def create_promo(stars: int, bonus: int, max_uses: int = 1, created_by: int = 0) -> PromoCode:
+    """Создаёт чек. stars и bonus — в сотых долях ⭐."""
+    code = secrets.token_urlsafe(9).replace("-", "").replace("_", "")[:12].upper()
+    async with Session() as session:
+        promo = PromoCode(code=code, stars=max(stars, 0), bonus=max(bonus, 0),
+                          max_uses=max(max_uses, 1), created_by=created_by)
+        session.add(promo)
+        await session.commit()
+        return promo
+
+
+async def activate_promo(code: str, user_id: int) -> tuple[bool, PromoCode | None]:
+    """Активирует чек. Возвращает (успех, чек)."""
+    code = (code or "").strip().upper()
+    if not code:
+        return False, None
+    async with Session() as session:
+        promo = await session.scalar(select(PromoCode).where(PromoCode.code == code))
+        if promo is None:
+            return False, None
+        if promo.used_count >= promo.max_uses:
+            return False, promo
+        # атомарно увеличиваем использованный счётчик
+        result = await session.execute(
+            update(PromoCode)
+            .where(PromoCode.id == promo.id, PromoCode.used_count < PromoCode.max_uses)
+            .values(used_count=PromoCode.used_count + 1)
+        )
+        if result.rowcount != 1:
+            await session.rollback()
+            return False, promo
+        await session.execute(update(User).where(User.id == user_id).values(
+            balance=User.balance + promo.stars,
+            bonus_balance=User.bonus_balance + promo.bonus,
+        ))
+        await session.commit()
+        return True, promo
+
+
+async def list_promos(limit: int = 20) -> list[PromoCode]:
+    async with Session() as session:
+        rows = await session.scalars(select(PromoCode).order_by(PromoCode.id.desc()).limit(limit))
         return list(rows)

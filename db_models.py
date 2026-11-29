@@ -63,6 +63,33 @@ class Sponsor(Base):
     chat_id: Mapped[int] = mapped_column(BigInteger, unique=True)
     title: Mapped[str] = mapped_column(String(128))
     url: Mapped[str] = mapped_column(String(256))
+    quantity: Mapped[int] = mapped_column(Integer, default=0)  # сколько подписчиков нужно, 0 — без лимита
+    done_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SponsorSub(Base):
+    """Кто уже засчитан подписчиком канала-спонсора (чтобы не считать одного дважды)."""
+    __tablename__ = "sponsor_subs"
+    __table_args__ = (UniqueConstraint("sponsor_id", "user_id", name="uq_sponsor_user"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sponsor_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class PromoCode(Base):
+    """Чек на звёзды и активации."""
+    __tablename__ = "promo_codes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    stars: Mapped[int] = mapped_column(Integer, default=0)  # сотые ⭐ на баланс
+    bonus: Mapped[int] = mapped_column(Integer, default=0)  # сотые ⭐ активаций (бонусные, только на задания)
+    max_uses: Mapped[int] = mapped_column(Integer, default=1)
+    used_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[int] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -196,6 +223,7 @@ NEW_COLUMNS = {
     "withdrawals": (Withdrawal, {"fee": "0"}),
     "tasks": (Task, {"bonus_left": "0"}),
     "payments": (Payment, {"bonus": "0"}),
+    "sponsors": (Sponsor, {"quantity": "0", "done_count": "0"}),
 }
 
 

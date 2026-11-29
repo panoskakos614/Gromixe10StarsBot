@@ -1,11 +1,11 @@
-"""Пользователь: баланс, кабинет заказчика, проверка подписки, бонус дня, вывод, пополнение."""
+"""Пользователь: баланс, кабинет заказчика, проверка подписки, бонус дня, вывод, пополнение, чеки."""
 
 from datetime import timedelta
 from html import escape
 
 from aiogram import Bot, F
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, LabeledPrice, Message
 
@@ -21,11 +21,12 @@ from config import (
     WITHDRAW_OPTIONS,
     fmt,
     hold_period,
+    plural,
     topup_bonus,
     utcnow,
 )
 from db_users import claim_bonus, get_user, register_user, withdraw_refs_missing
-from db_wallet import create_withdrawal, get_wallet, withdraw_fee
+from db_wallet import activate_promo, create_withdrawal, get_wallet, withdraw_fee
 from antifraud import current_risk
 from subscription import check_access
 from keyboards import (
@@ -42,7 +43,6 @@ from keyboards import (
 )
 from admin_cards import send_withdrawal_card
 from user_start import TopupForm, WELCOME_TEXT, gate_callback, gate_message, try_credit, user_router
-from user_menu import withdraw_lock_line
 
 
 # ---------- Мой баланс ----------
@@ -62,9 +62,6 @@ async def balance_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     if wallet.pending:
         lines.append(f"⏳ Ждут выплаты: {fmt(wallet.pending)}⭐")
     lines.append(f"💸 Всего выведено: {fmt(wallet.withdrawn)}⭐")
-    have, missing = await withdraw_refs_missing(user_id)
-    if missing:
-        lines.append("\n" + withdraw_lock_line(have))
     markup = kb(
         [btn("💳 Пополнить", "topup", style="success"), btn("💸 Вывести", "withdraw", style="primary")],
         [btn("🔄 Обновить", "balance")],
@@ -218,8 +215,13 @@ async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
         return
     have, missing = await withdraw_refs_missing(call.from_user.id)
     if missing:
-        await call.answer(f"🔒 Вывод откроется после {WITHDRAW_MIN_REFS} засчитанных друзей. "
-                          f"Сейчас: {have}/{WITHDRAW_MIN_REFS}", show_alert=True)
+        missing_text = f"{missing} {plural(missing, 'друга', 'друзей', 'друзей')}"
+        alert_text = (
+            f"❗ Тебе осталось пригласить {missing_text}!\n\n"
+            f"👥 Пригласи их чтобы разблокировать вывод!\n\n"
+            f"Ещё друзей засчитано: {have}, друзья засчитываются даже когда уже были в каналах или не прошли 5 заданий, но не дают звёзд на баланс"
+        )
+        await call.answer(alert_text, show_alert=True)
         return
     withdrawal, reason = await create_withdrawal(call.from_user.id, amount * 100)
     if reason == "pending":
@@ -242,6 +244,29 @@ async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
         f"Звёзды отправим после проверки — я пришлю уведомление.",
     )
     await send_withdrawal_card(bot, withdrawal)
+
+
+# ---------- Чеки ----------
+
+@user_router.message(Command("activate"))
+async def activate_check(message: Message, command: CommandObject, bot: Bot) -> None:
+    code = (command.args or "").strip().upper()
+    if not code:
+        await message.answer("Использование: <code>/activate КОД</code>")
+        return
+    ok, promo = await activate_promo(code, message.from_user.id)
+    if not ok:
+        if promo is None:
+            await message.answer("❌ Чек не найден.")
+        else:
+            await message.answer("❌ Этот чек уже использован максимальное число раз.")
+        return
+    parts = []
+    if promo.stars:
+        parts.append(f"+{fmt(promo.stars)}⭐ на баланс")
+    if promo.bonus:
+        parts.append(f"+{fmt(promo.bonus)}⭐ активаций (на задания)")
+    await message.answer("✅ <b>Чек активирован!</b>\n" + "\n".join(parts))
 
 
 # ---------- Пополнение баланса (Telegram Stars) ----------

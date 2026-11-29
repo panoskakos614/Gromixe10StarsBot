@@ -15,6 +15,7 @@ from db_models import (
     A_SKIPPED,
     Session,
     Sponsor,
+    SponsorSub,
     T_ACTIVE,
     T_CANCELLED,
     T_COMPLETED,
@@ -255,9 +256,9 @@ async def list_sponsors() -> list[Sponsor]:
         return list(await session.scalars(select(Sponsor).order_by(Sponsor.id)))
 
 
-async def add_sponsor(chat_id: int, title: str, url: str) -> bool:
+async def add_sponsor(chat_id: int, title: str, url: str, quantity: int = 0) -> bool:
     async with Session() as session:
-        session.add(Sponsor(chat_id=chat_id, title=title[:128], url=url))
+        session.add(Sponsor(chat_id=chat_id, title=title[:128], url=url, quantity=max(quantity, 0)))
         try:
             await session.commit()
             return True
@@ -271,3 +272,28 @@ async def delete_sponsor(chat_id: int) -> bool:
         result = await session.execute(delete(Sponsor).where(Sponsor.chat_id == chat_id))
         await session.commit()
         return result.rowcount > 0
+
+
+async def try_count_sponsor_sub(sponsor_id: int, user_id: int) -> bool:
+    """Записывает нового подписчика канала-спонсора.
+
+    Возвращает True, если спонсор набрал лимит и был удалён из ОП.
+    Повторный вызов для того же пользователя ничего не делает.
+    """
+    async with Session() as session:
+        session.add(SponsorSub(sponsor_id=sponsor_id, user_id=user_id))
+        try:
+            await session.flush()
+        except IntegrityError:
+            await session.rollback()
+            return False
+        sponsor = await session.get(Sponsor, sponsor_id)
+        if sponsor is None:
+            await session.rollback()
+            return False
+        sponsor.done_count += 1
+        reached = sponsor.quantity > 0 and sponsor.done_count >= sponsor.quantity
+        if reached:
+            await session.delete(sponsor)
+        await session.commit()
+        return reached

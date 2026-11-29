@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 
 from config import ADMIN_IDS, CHANNEL_ID, CHANNEL_URL, log
 from utils import safe_send
-from db_tasks import list_sponsors
+from db_tasks import list_sponsors, try_count_sponsor_sub
 
 
 # =====================================================================
@@ -23,6 +23,7 @@ class Channel:
     chat_id: int | str
     title: str
     url: str
+    sponsor_id: int | None = None
 
 
 MAIN_CHANNEL = Channel(CHANNEL_ID, "Наш канал", CHANNEL_URL)
@@ -40,8 +41,11 @@ async def required_channels() -> list[Channel]:
         return channels
     channels = [MAIN_CHANNEL]
     for sponsor in await list_sponsors():
-        if sponsor.chat_id != _main_chat_numeric_id:
-            channels.append(Channel(sponsor.chat_id, sponsor.title, sponsor.url))
+        if sponsor.chat_id == _main_chat_numeric_id:
+            continue
+        if sponsor.quantity > 0 and sponsor.done_count >= sponsor.quantity:
+            continue
+        channels.append(Channel(sponsor.chat_id, sponsor.title, sponsor.url, sponsor.id))
     _channels_cache = (time.monotonic(), channels)
     return channels
 
@@ -100,6 +104,9 @@ async def check_access(bot: Bot, user_id: int, use_cache: bool = True) -> tuple[
             await _alert_channel_problem(bot, channel)
         elif not status:
             missing.append(channel)
+        elif channel.sponsor_id is not None:
+            # пользователь подписан на канал-спонсор — засчитываем его
+            await try_count_sponsor_sub(channel.sponsor_id, user_id)
     if not missing and main_ok:
         _access_cache[user_id] = time.monotonic() + 300
     return missing, main_ok

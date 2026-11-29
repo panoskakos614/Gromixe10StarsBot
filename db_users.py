@@ -316,11 +316,21 @@ async def counted_friends(user_id: int) -> int:
             User.referrer_id == user_id, User.ref_counted.is_(True), _not_revoked())) or 0)
 
 
+async def counted_friends_for_withdraw(user_id: int) -> int:
+    """Считает друзей для разблокировки вывода: все приглашённые, кроме забаненных и отсеянных как накрутка/отписавшиеся."""
+    async with Session() as session:
+        return int(await session.scalar(select(func.count()).select_from(User).where(
+            User.referrer_id == user_id,
+            User.is_banned.is_(False),
+            or_(User.ref_status.is_(None), User.ref_status.notin_((REF_FRAUD, REF_REVOKED)))
+        )) or 0)
+
+
 async def withdraw_refs_missing(user_id: int) -> tuple[int, int]:
-    """(сколько друзей засчитано, сколько ещё нужно для вывода)."""
+    """(сколько друзей засчитано для вывода, сколько ещё нужно для вывода)."""
     if WITHDRAW_MIN_REFS <= 0:
         return 0, 0
-    have = await counted_friends(user_id)
+    have = await counted_friends_for_withdraw(user_id)
     return have, max(0, WITHDRAW_MIN_REFS - have)
 
 
