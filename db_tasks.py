@@ -38,9 +38,22 @@ class DoneResult(Enum):
     CLOSED = "closed"     # задание закончилось или остановлено
 
 
+def norm_bot_username(username: str) -> str:
+    """Единый вид username бота: без @, в нижнем регистре, без пробелов.
+
+    Telegram в разных местах присылает username то с @, то без, то в разном
+    регистре. Приводим к одному виду при сохранении задания (create_task)
+    и при поиске (find_bot_task), иначе задание «запусти @FlyerServiceBot»
+    может не найтись, если админ ввёл @, а Telegram прислал без @.
+    """
+    return (username or "").strip().lstrip("@").lower()
+
+
 async def create_task(owner_id: int, kind: str, chat_id: int | None, target: str, title: str, url: str,
                       quantity: int, price: int, reward: int, auto_approve: bool) -> Task | None:
     """Списывает стоимость с баланса заказчика и создаёт задание. None — не хватило звёзд."""
+    if kind == "bot":
+        target = norm_bot_username(target)
     async with Session() as session:
         cost = quantity * price
         owner = await session.get(User, owner_id)
@@ -140,10 +153,16 @@ async def next_task_for(user_id: int) -> Task | None:
 
 
 async def find_bot_task(bot_username: str, user_id: int) -> Task | None:
+    """Ищет активное задание «запусти бота» для указанного username.
+
+    Нормализуем username, чтобы «@FlyerServiceBot», «FlyerServiceBot»
+    и «flyerservicebot» находили одно и то же задание.
+    """
+    target = norm_bot_username(bot_username)
     async with Session() as session:
         return await session.scalar(
             _available_tasks_query(user_id)
-            .where(Task.kind == "bot", Task.target == bot_username.lower())
+            .where(Task.kind == "bot", Task.target == target)
             .order_by(Task.id)
             .limit(1)
         )
