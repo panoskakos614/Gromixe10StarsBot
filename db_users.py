@@ -334,6 +334,31 @@ async def withdraw_refs_missing(user_id: int) -> tuple[int, int]:
     return have, max(0, WITHDRAW_MIN_REFS - have)
 
 
+async def withdraw_refs_tasks_status(user_id: int) -> tuple[int, int, list[tuple[str, int]]]:
+    """Возвращает (сколько друзей выполнили задания, всего друзей, список не выполнивших)."""
+    async with Session() as session:
+        friends = await session.scalars(
+            select(User).where(
+                User.referrer_id == user_id,
+                User.ref_counted.is_(True),
+                _not_revoked(),
+                User.is_banned.is_(False)
+            )
+        )
+        friends = list(friends)
+        total = len(friends)
+        ready = 0
+        missing = []
+        for friend in friends:
+            valid, _ = await _task_counts(session, friend.id)
+            if valid >= REF_TASKS_REQUIRED:
+                ready += 1
+            else:
+                name = f"@{friend.username}" if friend.username else friend.first_name or f"ID {friend.id}"
+                missing.append((name, valid))
+        return ready, total, missing
+
+
 async def get_active_user_ids() -> list[int]:
     async with Session() as session:
         return list(await session.scalars(select(User.id).where(User.is_banned.is_(False))))

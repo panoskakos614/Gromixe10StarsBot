@@ -15,6 +15,7 @@ from config import (
     MAX_TOPUP,
     MIN_TOPUP,
     REF_REWARD,
+    REF_TASKS_REQUIRED,
     TOPUP_BONUS,
     WITHDRAW_FEE_PERCENT,
     WITHDRAW_MIN_REFS,
@@ -25,7 +26,13 @@ from config import (
     topup_bonus,
     utcnow,
 )
-from db_users import claim_bonus, get_user, register_user, withdraw_refs_missing
+from db_users import (
+    claim_bonus,
+    get_user,
+    register_user,
+    withdraw_refs_missing,
+    withdraw_refs_tasks_status,
+)
 from db_wallet import activate_promo, create_withdrawal, get_wallet, withdraw_fee
 from antifraud import current_risk
 from subscription import check_access
@@ -213,6 +220,8 @@ async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
     if amount not in WITHDRAW_OPTIONS:
         await call.answer("Эта сумма больше недоступна")
         return
+
+    # 1. Проверка на минимальное количество засчитанных друзей
     have, missing = await withdraw_refs_missing(call.from_user.id)
     if missing:
         missing_text = f"{missing} {plural(missing, 'друга', 'друзей', 'друзей')}"
@@ -223,6 +232,25 @@ async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
         )
         await call.answer(alert_text, show_alert=True)
         return
+
+    # 2. Проверка, что каждый засчитанный друг выполнил нужное число заданий
+    ready, total, missing_tasks = await withdraw_refs_tasks_status(call.from_user.id)
+    if missing_tasks:
+        lines = [
+            f"👥 <b>Для вывода каждый засчитанный реферал должен выполнить {REF_TASKS_REQUIRED}+ заданий.</b>",
+            f"Готово: <b>{ready}/{total}</b>.",
+            "",
+            "❌ <b>Ещё не выполнили:</b>"
+        ]
+        for i, (name, count) in enumerate(missing_tasks, 1):
+            lines.append(f"{i}. {escape(name)} — {count}/{REF_TASKS_REQUIRED}")
+        lines.append("")
+        lines.append("Выполни условие и нажми сумму вывода снова.")
+        await bot.send_message(call.from_user.id, "\n".join(lines))
+        await call.answer("❗ Условия вывода не выполнены.\nПодробности — в сообщении бота.", show_alert=True)
+        return
+
+    # 3. Создание заявки
     withdrawal, reason = await create_withdrawal(call.from_user.id, amount * 100)
     if reason == "pending":
         await call.answer("У тебя уже есть заявка в обработке. Дождись её 🙂", show_alert=True)
