@@ -501,7 +501,7 @@ class Sponsor(Base):
 class SponsorJoin(Base):
     """Кто подписался на канал ОП через бота: seen — бот показал канал, joined — подписался и засчитан."""
     __tablename__ = "sponsor_joins"
-    __table_args__ = (UniqueConstraint("sponsor_id", "user_id", name="uq_sponsor_user"),)
+    __table_args__ = (UniqueConstraint("sponsor_id", "user_id", name="uq_sponsor_joins_sponsor_user"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     sponsor_id: Mapped[int] = mapped_column(Integer, index=True)
@@ -526,7 +526,7 @@ class Check(Base):
 class CheckUse(Base):
     """Кто уже активировал чек (один раз на человека)."""
     __tablename__ = "check_uses"
-    __table_args__ = (UniqueConstraint("check_id", "user_id", name="uq_check_user"),)
+    __table_args__ = (UniqueConstraint("check_id", "user_id", name="uq_check_uses_check_user"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     check_id: Mapped[int] = mapped_column(Integer, index=True)
@@ -557,7 +557,7 @@ class Task(Base):
 class TaskAction(Base):
     """Что пользователь сделал с заданием: выполнил, пропустил, награду списали."""
     __tablename__ = "task_actions"
-    __table_args__ = (UniqueConstraint("task_id", "user_id", name="uq_task_user"),)
+    __table_args__ = (UniqueConstraint("task_id", "user_id", name="uq_task_actions_task_user"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     task_id: Mapped[int] = mapped_column(Integer, index=True)
@@ -685,8 +685,18 @@ async def init_db() -> None:
                 added.append(f"{table}.{name}")
         return added
 
-    async with engine.begin() as conn:
-        added = await conn.run_sync(_migrate)
+    # Если базу одновременно создают два запуска бота (Railway при деплое держит старый и новый),
+    # второй может упасть с «already exists». Пробуем ещё раз: таблицы уже будут на месте.
+    for attempt in range(1, 4):
+        try:
+            async with engine.begin() as conn:
+                added = await conn.run_sync(_migrate)
+            break
+        except Exception as e:
+            if attempt == 3:
+                raise
+            log.warning("Не получилось подготовить базу (попытка %s): %s. Пробую ещё раз...", attempt, e)
+            await asyncio.sleep(3 * attempt)
     for name in added:
         log.info("В базу добавлена колонка %s", name)
 
