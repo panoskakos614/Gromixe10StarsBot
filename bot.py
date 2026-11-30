@@ -41,7 +41,11 @@
     HOLD_HOURS            сколько часов нельзя отписываться, иначе награда спишется (168 = 7 дней)
     MAX_REFS_PER_HOUR     лимит засчитанных друзей в час у одного человека (20, 0 = без лимита)
     ONLY_NEW_SUBSCRIBERS  не засчитывать друзей, которые уже были подписаны (true)
-    REQUIRE_USERNAME      засчитывать друзей только с username (false)
+    REQUIRE_USERNAME      засчитывать друзей только с username (true)
+    REF_FILTER_NEW        не засчитывать слишком новые аккаунты (true); NEW_ACCOUNT_DAYS — сколько дней (30),
+                          NEW_IDS_PER_DAY — сколько ID Telegram выдаёт в день, для оценки возраста (2500000)
+    REF_FILTER_LANG       не засчитывать друзей с языком «дешёвых» стран (true); список — BLOCKED_LANGS
+                          (hi,bn,ur,id,vi,fa,ar,...). Всё это можно менять в админке: 🛡 Фильтры друзей
     SUPPORT_CONTACT       контакт для вопросов по оплате (по умолчанию @ewiqc)
     FLYER_API_KEY         ключ Flyer для автоматической ОП (@FlyerServiceBot → Интеграция; пусто — Flyer выключен)
     WITHDRAW_MIN_REFS     сколько друзей нужно пригласить, чтобы выводить звёзды (3, 0 = без условия).
@@ -347,7 +351,14 @@ try:
     HOLD_HOURS = max(0, _env_int("HOLD_HOURS", 168))
     MAX_REFS_PER_HOUR = _env_int("MAX_REFS_PER_HOUR", 20)
     ONLY_NEW_SUBSCRIBERS = _env_bool("ONLY_NEW_SUBSCRIBERS", True)
-    REQUIRE_USERNAME = _env_bool("REQUIRE_USERNAME", False)
+    # Фильтры друзей (их можно включать/выключать в админке: 🛡 Фильтры друзей)
+    REQUIRE_USERNAME = _env_bool("REQUIRE_USERNAME", True)          # без username — не засчитываем
+    REF_FILTER_NEW = _env_bool("REF_FILTER_NEW", True)              # слишком новые аккаунты — не засчитываем
+    NEW_ACCOUNT_DAYS = max(1, _env_int("NEW_ACCOUNT_DAYS", 30))      # «новый» = моложе стольких дней (примерно)
+    NEW_IDS_PER_DAY = max(1, _env_int("NEW_IDS_PER_DAY", 2_500_000))  # сколько ID Telegram выдаёт в день (примерно)
+    REF_FILTER_LANG = _env_bool("REF_FILTER_LANG", True)            # языки «дешёвых» стран — не засчитываем
+    BLOCKED_LANGS = _env("BLOCKED_LANGS", "hi,bn,ur,ne,si,ta,te,mr,gu,pa,ml,kn,id,ms,vi,tl,fil,my,km,lo,"
+                                          "fa,ps,ar,am,so,sw,ha,yo,ig")
     SUPPORT_CONTACT = _env("SUPPORT_CONTACT", "@ewiqc") or "@ewiqc"
     FLYER_API_KEY = _env("FLYER_API_KEY")   # ключ Flyer (авто-ОП); пусто — Flyer выключен
     WITHDRAW_MIN_REFS = max(0, _env_int("WITHDRAW_MIN_REFS", 3))
@@ -604,6 +615,14 @@ class GameRound(Base):
     value: Mapped[int] = mapped_column(Integer)    # что выпало
     payout: Mapped[int] = mapped_column(Integer)   # сколько вернули игроку (0 — проигрыш)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class Setting(Base):
+    """Настройки, которые админ меняет прямо в боте (например, фильтры друзей)."""
+    __tablename__ = "bot_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(String(2000), default="")
 
 
 class CustomEmoji(Base):
@@ -2005,6 +2024,116 @@ async def check_channel_access(bot: Bot) -> None:
 
 
 # ============================================================================
+# REF_FILTERS: Фильтры друзей: не засчитываем аккаунты без username, слишком новые и с языком «дешёвых» стран.
+# ============================================================================
+
+FRONTIER_DAYS = 7          # «самые свежие ID» ищем среди тех, кто пришёл в бота за последние 7 дней
+CUTOFF_REFRESH = 3600      # пересчитываем границу раз в час
+
+
+def parse_langs(raw: str) -> list[str]:
+    langs = []
+    for part in re.split(r"[\s,;]+", raw.lower()):
+        part = part.strip()
+        if re.fullmatch(r"[a-z]{2,3}", part) and part not in langs:
+            langs.append(part)
+    return langs
+
+
+# Текущие настройки (в памяти, чтобы не ходить в базу на каждого друга)
+FILTERS: dict = {
+    "username": REQUIRE_USERNAME,
+    "new": REF_FILTER_NEW,
+    "lang": REF_FILTER_LANG,
+    "langs": parse_langs(BLOCKED_LANGS),
+    "manual_id": 0,            # если админ задал границу ID вручную (/setnewid); 0 — считаем сами
+}
+_cutoff = {"id": 0, "at": -CUTOFF_REFRESH * 2.0, "frontier": 0, "old_max": 0}
+
+
+async def load_ref_filters() -> None:
+    """При запуске: берём настройки из базы (если админ их менял) и считаем границу «нового» ID."""
+    async with Session() as session:
+        rows = {s.key: s.value for s in await session.scalars(select(Setting).where(Setting.key.like("rf_%")))}
+    for key in ("username", "new", "lang"):
+        if f"rf_{key}" in rows:
+            FILTERS[key] = rows[f"rf_{key}"] == "1"
+    if "rf_langs" in rows:
+        FILTERS["langs"] = parse_langs(rows["rf_langs"])
+    if rows.get("rf_manual_id", "").isdigit():
+        FILTERS["manual_id"] = int(rows["rf_manual_id"])
+    await refresh_new_id_cutoff(force=True)
+    log.info("Фильтры друзей: username=%s, новые=%s (граница ID %s), языки=%s %s",
+             FILTERS["username"], FILTERS["new"], _cutoff["id"] or "—", FILTERS["lang"], ",".join(FILTERS["langs"]))
+
+
+async def save_filter(key: str, value) -> None:
+    FILTERS[key] = value
+    if isinstance(value, bool):
+        raw = "1" if value else "0"
+    elif isinstance(value, list):
+        raw = ",".join(value)
+    else:
+        raw = str(value)
+    async with Session() as session:
+        setting = await session.get(Setting, f"rf_{key}")
+        if setting is None:
+            session.add(Setting(key=f"rf_{key}", value=raw))
+        else:
+            setting.value = raw
+        await session.commit()
+    if key == "manual_id":
+        await refresh_new_id_cutoff(force=True)
+
+
+async def refresh_new_id_cutoff(force: bool = False) -> int:
+    """Граница ID: у кого ID больше — аккаунт моложе ~NEW_ACCOUNT_DAYS дней.
+
+    Считаем так: самый большой ID среди пришедших в бота за последнюю неделю ≈ ID, которые Telegram
+    выдаёт сейчас. Отнимаем «сколько ID выдают за NEW_ACCOUNT_DAYS дней». И ещё: кто был в боте уже
+    NEW_ACCOUNT_DAYS дней назад, тот точно не новый — граница не ниже их ID.
+    """
+    now = time.monotonic()
+    if not force and now - _cutoff["at"] < CUTOFF_REFRESH:
+        return _cutoff["id"]
+    _cutoff["at"] = now
+    if FILTERS["manual_id"] > 0:
+        _cutoff["id"] = FILTERS["manual_id"]
+        return _cutoff["id"]
+    try:
+        async with Session() as session:
+            frontier = await session.scalar(select(func.max(User.id)).where(
+                User.created_at >= utcnow() - timedelta(days=FRONTIER_DAYS)))
+            if not frontier:
+                frontier = await session.scalar(select(func.max(User.id)))
+            old_max = await session.scalar(select(func.max(User.id)).where(
+                User.created_at <= utcnow() - timedelta(days=NEW_ACCOUNT_DAYS)))
+    except Exception as e:   # база недоступна — оставляем прошлую границу
+        log.warning("Не удалось посчитать границу новых аккаунтов: %s", e)
+        return _cutoff["id"]
+    frontier, old_max = int(frontier or 0), int(old_max or 0)
+    _cutoff.update(frontier=frontier, old_max=old_max)
+    _cutoff["id"] = max(frontier - NEW_ACCOUNT_DAYS * NEW_IDS_PER_DAY, old_max) if frontier else 0
+    return _cutoff["id"]
+
+
+def cutoff_info() -> dict:
+    return dict(_cutoff)
+
+
+def filter_reason(tg_user: TgUser) -> str | None:
+    """Причина не засчитывать друга по фильтрам или None."""
+    if FILTERS["username"] and not tg_user.username:
+        return "нет username"
+    if FILTERS["new"] and _cutoff["id"] and tg_user.id > _cutoff["id"]:
+        return f"новый аккаунт (моложе ~{NEW_ACCOUNT_DAYS} дн.)"
+    lang = (tg_user.language_code or "").lower().split("-")[0]
+    if FILTERS["lang"] and lang and lang in FILTERS["langs"]:
+        return f"язык {lang}"
+    return None
+
+
+# ============================================================================
 # KEYBOARDS: Клавиатуры, кнопки меню и общие помощники для текстов и сообщений.
 # ============================================================================
 
@@ -2147,9 +2276,7 @@ def fake_reason(tg_user: TgUser) -> str | None:
         return "аккаунт-бот"
     if not (tg_user.first_name or "").strip():
         return "пустое имя"
-    if REQUIRE_USERNAME and not tg_user.username:
-        return "нет username"
-    return None
+    return filter_reason(tg_user)   # без username / новый аккаунт / язык «дешёвой» страны
 
 
 # ============================================================================
@@ -2862,6 +2989,7 @@ async def check_farm(bot: Bot, referrer_id: int) -> None:
 
 async def try_credit(bot: Bot, tg_user: TgUser) -> None:
     """Пробует засчитать друга пригласившему. Вызывать только после успешной проверки подписки."""
+    await refresh_new_id_cutoff()
     reason = fake_reason(tg_user)
     if reason:
         log.info("Реферал %s не засчитан: %s", tg_user.id, reason)
@@ -3231,6 +3359,7 @@ async def admin_menu_kb() -> InlineKeyboardMarkup:
         [btn("📄 Выгрузка CSV", "adm_export"), btn("🚫 Бан / разбан", "adm_ban")],
         [btn("📊 Экономика", "adm_econ", style="success"), btn("✨ Премиум-эмодзи", "adm_emoji")],
         [btn("🧾 Чеки", "adm_checks"), btn("⚡ Скорость бота", "adm_ping")],
+        [btn("🛡 Фильтры друзей", "adm_filters")],
     )
 
 
@@ -5404,6 +5533,98 @@ async def cmd_delcheck(message: Message, command: CommandObject) -> None:
 
 
 # ============================================================================
+# ADMIN_FILTERS: Админка: фильтры друзей (🛡 Фильтры друзей, /setlangs, /setnewid).
+# ============================================================================
+
+FILTER_NAMES = {"username": "Без username", "new": "Новые аккаунты", "lang": "Языки «дешёвых» стран"}
+
+
+async def filters_screen() -> tuple[str, InlineKeyboardMarkup]:
+    await refresh_new_id_cutoff()
+    info = cutoff_info()
+
+    def mark(key: str) -> str:
+        return "✅ вкл" if FILTERS[key] else "❌ выкл"
+
+    if FILTERS["manual_id"]:
+        cutoff_line = f"граница задана вручную: ID больше <code>{FILTERS['manual_id']}</code>"
+    elif info["id"]:
+        cutoff_line = (f"граница (авто): ID больше <code>{info['id']}</code>\n"
+                       f"   самый свежий ID за неделю: <code>{info['frontier']}</code>")
+    else:
+        cutoff_line = "граница ещё не посчитана (мало людей в базе)"
+    text_ = (
+        "🛡 <b>Фильтры друзей</b>\n\n"
+        "За таких друзей пригласивший <b>не получает награду</b>. Сами они пользуются ботом как обычно.\n\n"
+        f"👤 Без username: <b>{mark('username')}</b>\n\n"
+        f"🆕 Новые аккаунты (моложе ~{NEW_ACCOUNT_DAYS} дн.): <b>{mark('new')}</b>\n"
+        f"   {cutoff_line}\n"
+        "   Возраст считается примерно, по ID. Задать границу вручную: <code>/setnewid 8000000000</code>, "
+        "вернуть авто: <code>/setnewid 0</code>\n\n"
+        f"🌍 Языки «дешёвых» стран: <b>{mark('lang')}</b>\n"
+        f"   <code>{', '.join(FILTERS['langs']) or '—'}</code>\n"
+        "   Страну Telegram не сообщает, смотрим язык приложения — это примерно. "
+        "Изменить список: <code>/setlangs hi,bn,id,vi</code>"
+    )
+    markup = kb(
+        [btn(f"👤 Username: {mark('username')}", "rf_toggle:username")],
+        [btn(f"🆕 Новые: {mark('new')}", "rf_toggle:new")],
+        [btn(f"🌍 Языки: {mark('lang')}", "rf_toggle:lang")],
+    )
+    return text_, markup
+
+
+@admin_router.callback_query(F.data == "adm_filters")
+async def adm_filters(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
+    await state.clear()
+    await call.answer()
+    text_, markup = await filters_screen()
+    await edit_or_send(call, bot, text_, markup)
+
+
+@admin_router.callback_query(F.data.startswith("rf_toggle:"))
+async def rf_toggle(call: CallbackQuery, bot: Bot) -> None:
+    key = call.data.split(":", 1)[1]
+    if key not in FILTER_NAMES:
+        await call.answer()
+        return
+    await save_filter(key, not FILTERS[key])
+    await call.answer(f"{FILTER_NAMES[key]}: {'включено' if FILTERS[key] else 'выключено'}")
+    text_, markup = await filters_screen()
+    await edit_or_send(call, bot, text_, markup)
+
+
+@admin_router.message(Command("filters"))
+async def cmd_filters(message: Message) -> None:
+    text_, markup = await filters_screen()
+    await message.answer(text_, reply_markup=markup)
+
+
+@admin_router.message(Command("setlangs"))
+async def cmd_setlangs(message: Message, command: CommandObject) -> None:
+    langs = parse_langs(command.args or "")
+    if not langs and (command.args or "").strip().lower() not in ("-", "off", "нет"):
+        await message.answer("Напиши коды языков через запятую, например: <code>/setlangs hi,bn,id,vi</code>\n"
+                             "Очистить список: <code>/setlangs -</code>")
+        return
+    await save_filter("langs", langs)
+    text_, markup = await filters_screen()
+    await message.answer("✅ Список языков сохранён.\n\n" + text_, reply_markup=markup)
+
+
+@admin_router.message(Command("setnewid"))
+async def cmd_setnewid(message: Message, command: CommandObject) -> None:
+    raw = (command.args or "").strip()
+    if not _is_number(raw):
+        await message.answer("Напиши ID-границу: <code>/setnewid 8000000000</code> — аккаунты с ID больше неё "
+                             "считаются новыми. <code>/setnewid 0</code> — бот считает границу сам.")
+        return
+    await save_filter("manual_id", int(raw))
+    text_, markup = await filters_screen()
+    await message.answer("✅ Сохранено.\n\n" + text_, reply_markup=markup)
+
+
+# ============================================================================
 # BOT: ЗАПУСК БОТА: порядок обработчиков, фоновые задачи, main()
 # ============================================================================
 
@@ -5468,6 +5689,7 @@ async def main() -> None:
     ])
     await check_channel_access(bot)
     await flyer_startup(bot)
+    await load_ref_filters()
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS пустой — админ-панель никому не доступна.")
     if REF_REWARD > ref_margin():
