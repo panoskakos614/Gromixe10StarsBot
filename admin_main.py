@@ -28,6 +28,7 @@ from db_users import get_top, get_user
 from db_wallet import pending_withdrawals
 from db_tasks import change_task_status, get_task, stop_task_with_refund, tasks_on_moderation
 from db_games import Economy, get_economy, get_global_stats, ref_margin
+from db_checks import checks_total
 from keyboards import btn, cb_int, edit_or_send, kb, main_menu, user_title
 from background import measure_speed
 from admin_cards import moderation_card
@@ -56,7 +57,7 @@ async def admin_menu_kb() -> InlineKeyboardMarkup:
         [btn("📢 Каналы ОП", "adm_channels"), btn("💰 Балансы", "adm_money")],
         [btn("📄 Выгрузка CSV", "adm_export"), btn("🚫 Бан / разбан", "adm_ban")],
         [btn("📊 Экономика", "adm_econ", style="success"), btn("✨ Премиум-эмодзи", "adm_emoji")],
-        [btn("⚡ Скорость бота", "adm_ping")],
+        [btn("🧾 Чеки", "adm_checks"), btn("⚡ Скорость бота", "adm_ping")],
     )
 
 
@@ -111,7 +112,7 @@ def signed(cents: int) -> str:
     return f"+{fmt(cents)}" if cents >= 0 else fmt(cents)
 
 
-def economy_text(e: Economy) -> str:
+def economy_text(e: Economy, checks: int = 0) -> str:
     verdict = (f"✅ <b>Бот в плюсе на {fmt(e.profit)}⭐</b>" if e.profit >= 0
                else f"⚠️ <b>Бот в минусе на {fmt(-e.profit)}⭐</b>")
     rtps = [game_rtp(g) for g in GAMES.values()]
@@ -139,7 +140,8 @@ def economy_text(e: Economy) -> str:
         f"Бонусы дня: {signed(-e.bonuses)}⭐\n"
         + (f"Бонусы к пополнениям (ушли в задания): {signed(-e.topup_bonus_spent)}⭐ "
            f"(выдано всего {fmt(e.topup_bonus_given)}⭐)\n" if e.topup_bonus_given or e.topup_bonus_spent else "")
-        + f"Ручные начисления и прочее: {signed(e.other)}⭐\n\n"
+        + (f"Чеки: {signed(-checks)}⭐\n" if checks else "")
+        + f"Ручные начисления и прочее: {signed(e.other + checks)}⭐\n\n"
         "<b>Настройки</b>\n"
         f"Подписчик: заказчик платит {fmt(SUB_TASK_PRICE)}⭐, исполнитель получает {fmt(SUB_TASK_REWARD)}⭐\n"
         f"Запуск бота: {fmt(BOT_TASK_PRICE)}⭐ → {fmt(BOT_TASK_REWARD)}⭐\n"
@@ -168,12 +170,12 @@ async def cmd_ping(message: Message, bot: Bot) -> None:
 @admin_router.callback_query(F.data == "adm_econ")
 async def adm_economy(call: CallbackQuery, bot: Bot) -> None:
     await call.answer()
-    await bot.send_message(call.from_user.id, economy_text(await get_economy()))
+    await bot.send_message(call.from_user.id, economy_text(await get_economy(), await checks_total()))
 
 
 @admin_router.message(Command("economy"))
 async def cmd_economy(message: Message) -> None:
-    await message.answer(economy_text(await get_economy()))
+    await message.answer(economy_text(await get_economy(), await checks_total()))
 
 
 # ---------- Модерация заданий ----------

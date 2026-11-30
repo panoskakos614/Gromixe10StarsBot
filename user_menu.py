@@ -12,7 +12,6 @@ from config import (
     REF_REWARD,
     REF_TASKS_REQUIRED,
     WITHDRAW_FEE_PERCENT,
-    WITHDRAW_MIN_REFS,
     WITHDRAW_OPTIONS,
     fmt,
     hold_period,
@@ -27,7 +26,6 @@ from db_users import (
     get_top_earnings,
     get_user_stats,
     register_user,
-    withdraw_refs_missing,
 )
 from db_wallet import get_wallet, withdraw_fee
 from keyboards import (
@@ -80,13 +78,10 @@ async def earn_screen(message: Message, bot: Bot, state: FSMContext) -> None:
         f"Друг засчитывается, когда подпишется на каналы{ref_tasks_note()}.{notes_text}\n\n"
         f"👥 Друзей засчитано: <b>{stats.invited_counted}</b>"
         + (f"\n⏳ Ещё выполняют условия: <b>{stats.invited_waiting}</b>" if stats.invited_waiting else "")
-        + (f"\n🚫 Не засчитано (похоже на накрутку): <b>{stats.invited_fraud}</b>" if stats.invited_fraud else "")
-        + (f"\n🔒 Вывод откроется на {WITHDRAW_MIN_REFS} друзьях"
-           if 0 < WITHDRAW_MIN_REFS and stats.invited_counted < WITHDRAW_MIN_REFS else ""),
+        + (f"\n🚫 Не засчитано (похоже на накрутку): <b>{stats.invited_fraud}</b>" if stats.invited_fraud else ""),
         reply_markup=kb(
             [btn("📋 Копировать ссылку", copy=link, style="primary")],
             [btn("📤 Отправить друзьям", url=share_url(link), style="success")],
-            [btn("🏆 Топ рефоводов", "top:ref")],
         ),
     )
 
@@ -204,23 +199,14 @@ async def bonus_screen(message: Message, bot: Bot, state: FSMContext) -> None:
     )
 
 
-def withdraw_lock_line(have: int) -> str:
-    return (f"🔒 Вывод откроется, когда засчитается <b>{WITHDRAW_MIN_REFS}</b> "
-            f"{plural(WITHDRAW_MIN_REFS, 'друг', 'друга', 'друзей')}. Сейчас: <b>{have}/{WITHDRAW_MIN_REFS}</b>")
+def withdraw_lock_alert(have: int, missing: int) -> str:
+    """Окошко, когда звёзд на вывод хватает, а друзей меньше, чем нужно."""
+    return (f"❗ Тебе осталось пригласить {missing} {plural(missing, 'друга', 'друзей', 'друзей')}!\n\n"
+            f"👥 Пригласи {'его' if missing == 1 else 'их'} чтобы разблокировать вывод!\n\n"
+            f"Друзей засчитано: {have}")
 
 
 async def withdraw_view(bot: Bot, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    have, missing = await withdraw_refs_missing(user_id)
-    if missing:
-        wallet = await get_wallet(user_id)
-        link = await ref_link(bot, user_id)
-        text_ = (
-            "💸 <b>Вывод звёзд</b>\n\n"
-            f"На балансе: <b>{fmt(wallet.balance)}⭐</b>\n\n"
-            f"{withdraw_lock_line(have)}\n\n"
-            f"🔗 <code>{link}</code>"
-        )
-        return text_, kb([btn("📤 Пригласить друзей", url=share_url(link), style="success")])
     wallet = await get_wallet(user_id)
     hold_line = f"\n🔒 На проверке: {fmt(wallet.hold)}⭐ (станут доступны после {hold_period()})" if wallet.hold else ""
     options = [btn(f"{amount}⭐", f"wd:{amount}", style="success") for amount in WITHDRAW_OPTIONS]

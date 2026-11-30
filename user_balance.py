@@ -17,7 +17,6 @@ from config import (
     REF_REWARD,
     TOPUP_BONUS,
     WITHDRAW_FEE_PERCENT,
-    WITHDRAW_MIN_REFS,
     WITHDRAW_OPTIONS,
     fmt,
     hold_period,
@@ -41,8 +40,16 @@ from keyboards import (
     subscribe_kb,
 )
 from admin_cards import send_withdrawal_card
-from user_start import TopupForm, WELCOME_TEXT, gate_callback, gate_message, try_credit, user_router
-from user_menu import withdraw_lock_line
+from user_start import (
+    TopupForm,
+    WELCOME_TEXT,
+    gate_callback,
+    gate_message,
+    redeem_pending_check,
+    try_credit,
+    user_router,
+)
+from user_menu import withdraw_lock_alert
 
 
 # ---------- Мой баланс ----------
@@ -62,9 +69,6 @@ async def balance_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     if wallet.pending:
         lines.append(f"⏳ Ждут выплаты: {fmt(wallet.pending)}⭐")
     lines.append(f"💸 Всего выведено: {fmt(wallet.withdrawn)}⭐")
-    have, missing = await withdraw_refs_missing(user_id)
-    if missing:
-        lines.append("\n" + withdraw_lock_line(have))
     markup = kb(
         [btn("💳 Пополнить", "topup", style="success"), btn("💸 Вывести", "withdraw", style="primary")],
         [btn("🔄 Обновить", "balance")],
@@ -156,6 +160,7 @@ async def check_subscription(call: CallbackQuery, bot: Bot) -> None:
         WELCOME_TEXT.format(name=escape(call.from_user.first_name or "друг"), ref=fmt(REF_REWARD)),
         reply_markup=main_menu(),
     )
+    await redeem_pending_check(bot, call.from_user)
 
 
 # ---------- Ежедневный бонус ----------
@@ -208,6 +213,11 @@ async def bonus_claim(call: CallbackQuery, bot: Bot) -> None:
 
 # ---------- Вывод звёзд ----------
 
+async def no_money_alert(call: CallbackQuery, total: int, available: int) -> None:
+    need = f"Нужно {fmt(total)}⭐ (с комиссией {WITHDRAW_FEE_PERCENT}%). " if WITHDRAW_FEE_PERCENT else ""
+    await call.answer(f"Недостаточно звёзд. {need}Доступно к выводу: {fmt(max(available, 0))}⭐", show_alert=True)
+
+
 @user_router.callback_query(F.data.startswith("wd:"))
 async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
     if not await gate_callback(call, bot):
@@ -216,10 +226,15 @@ async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
     if amount not in WITHDRAW_OPTIONS:
         await call.answer("Эта сумма больше недоступна")
         return
+    wallet = await get_wallet(call.from_user.id)
+    total = amount * 100 + withdraw_fee(amount * 100)
+    if wallet.available < total:
+        await no_money_alert(call, total, wallet.available)
+        return
+    # звёзд хватает — проверяем друзей (сообщение о друзьях показываем, только когда на вывод уже накоплено)
     have, missing = await withdraw_refs_missing(call.from_user.id)
     if missing:
-        await call.answer(f"🔒 Вывод откроется после {WITHDRAW_MIN_REFS} засчитанных друзей. "
-                          f"Сейчас: {have}/{WITHDRAW_MIN_REFS}", show_alert=True)
+        await call.answer(withdraw_lock_alert(have, missing), show_alert=True)
         return
     withdrawal, reason = await create_withdrawal(call.from_user.id, amount * 100)
     if reason == "pending":
@@ -227,10 +242,7 @@ async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
         return
     if reason == "no_money":
         wallet = await get_wallet(call.from_user.id)
-        total = amount * 100 + withdraw_fee(amount * 100)
-        need = f"Нужно {fmt(total)}⭐ (с комиссией {WITHDRAW_FEE_PERCENT}%). " if WITHDRAW_FEE_PERCENT else ""
-        await call.answer(f"Недостаточно звёзд. {need}Доступно к выводу: {fmt(max(wallet.available, 0))}⭐",
-                          show_alert=True)
+        await no_money_alert(call, total, wallet.available)
         return
 
     await call.answer("Заявка создана ✅")

@@ -29,6 +29,7 @@ from config import (
 from utils import notify_admins, safe_send
 from db_users import CreditResult, credit_referral, get_user, register_user
 from db_wallet import credit_payment, get_payment
+from db_checks import CheckResult, activate_check
 from antifraud import FARM_ALERT_COUNT, _farm_alerts, assess_user, fraud_referrals, mark_referral_fraud
 from subscription import check_access
 from keyboards import (
@@ -142,6 +143,45 @@ async def try_credit(bot: Bot, tg_user: TgUser) -> None:
             )
 
 
+# ---------- Чеки на звёзды ----------
+
+_pending_checks: dict[int, str] = {}   # кто открыл чек, но ещё не подписался на каналы: user_id -> код чека
+
+
+def parse_check_code(args: str | None) -> str | None:
+    """Достаёт код из 'chk_ABC123'."""
+    if not args or not args.startswith("chk_"):
+        return None
+    code = args[len("chk_"):]
+    return code if code.isalnum() and len(code) <= 32 else None
+
+
+async def redeem_check(bot: Bot, tg_user: TgUser, code: str) -> None:
+    """Активирует чек. Вызывать только после успешной проверки подписки."""
+    _pending_checks.pop(tg_user.id, None)
+    if tg_user.is_bot:
+        return
+    result, check = await activate_check(code, tg_user.id)
+    if result == CheckResult.OK:
+        text_ = f"🧾 <b>Чек активирован!</b>\n\n+{fmt(check.amount)}⭐ уже на твоём балансе 💰"
+    elif result == CheckResult.ALREADY:
+        text_ = "🧾 Ты уже активировал этот чек — один чек можно забрать только один раз."
+    elif result == CheckResult.USED_UP:
+        text_ = "😔 Чек закончился — все активации уже забрали."
+    elif result == CheckResult.OWN:
+        text_ = "🧾 Это твой чек — свой чек активировать нельзя."
+    else:
+        text_ = "🧾 Чек не найден или уже удалён."
+    await safe_send(bot, tg_user.id, text_)
+
+
+async def redeem_pending_check(bot: Bot, tg_user: TgUser) -> None:
+    """После подписки на каналы активирует чек, который человек открыл до подписки."""
+    code = _pending_checks.get(tg_user.id)
+    if code:
+        await redeem_check(bot, tg_user, code)
+
+
 WELCOME_TEXT = (
     "Привет, {name}! 👋\n\n"
     "⭐ Друзья — <b>+{ref}⭐</b> за каждого\n"
@@ -199,6 +239,7 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot, state: F
     await state.clear()
     tg_user = message.from_user
     referrer_id = parse_referrer(command.args)
+    check_code = parse_check_code(command.args)
     if referrer_id == tg_user.id:
         referrer_id = None  # себя пригласить нельзя
 
@@ -223,7 +264,11 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot, state: F
         )
 
     if missing:
-        await message.answer(SUBSCRIBE_TEXT, reply_markup=subscribe_kb(missing))
+        check_note = ""
+        if check_code:
+            _pending_checks[tg_user.id] = check_code
+            check_note = "\n\n🧾 Звёзды по чеку начислятся сразу после проверки подписки."
+        await message.answer(SUBSCRIBE_TEXT + check_note, reply_markup=subscribe_kb(missing))
         return
     if verified:
         await try_credit(bot, tg_user)
@@ -231,6 +276,8 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot, state: F
         WELCOME_TEXT.format(name=escape(tg_user.first_name or "друг"), ref=fmt(REF_REWARD)),
         reply_markup=main_menu(),
     )
+    if check_code:
+        await redeem_check(bot, tg_user, check_code)
 
 
 @user_router.message(Command("paysupport"))
@@ -260,8 +307,10 @@ async def cmd_terms(message: Message) -> None:
     if GAMES_ENABLED:
         rules.append("Игры — на удачу, ставь только то, что не жалко.")
     if WITHDRAW_MIN_REFS:
-        rules.append(f"Вывод доступен, когда засчитано {WITHDRAW_MIN_REFS} "
-                     f"{plural(WITHDRAW_MIN_REFS, 'друг', 'друга', 'друзей')}.")
+        rules.append(f"Вывод откроется, когда пригласишь {WITHDRAW_MIN_REFS} "
+                     f"{plural(WITHDRAW_MIN_REFS, 'друга', 'друзей', 'друзей')}. Для вывода засчитываются все друзья, "
+                     f"пришедшие по твоей ссылке, — даже если они уже были в каналах или не выполнили "
+                     f"задания (звёзд за таких не начисляется).")
     rules += ["За ботов, фермы и мультиаккаунты ничего не начисляется, за накрутку — бан без выплаты.",
               "Вывод — по заявке, после проверки администратором"
               + (f", комиссия {WITHDRAW_FEE_PERCENT}%." if WITHDRAW_FEE_PERCENT else "."),
