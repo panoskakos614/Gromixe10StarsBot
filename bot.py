@@ -2823,22 +2823,23 @@ class TaskForm(StatesGroup):
 _limit_alerts: dict[int, float] = {}  # чтобы не спамить админу о лимите чаще раза в час
 
 
-async def gate_message(message: Message, bot: Bot) -> bool:
-    """True — доступ есть. Иначе показывает каналы для подписки."""
+async def gate_message(message: Message, bot: Bot, fresh: bool = False) -> bool:
+    """True — доступ есть. Иначе показывает каналы для подписки.
+    fresh=True — спросить Flyer заново, без кэша (перед бонусом и выводом: новый шанс показать ОП Flyer)."""
     missing, _ = await check_access(bot, message.from_user.id)
     if missing:
         await message.answer(SUBSCRIBE_TEXT, reply_markup=subscribe_kb(missing))
         return False
-    return await flyer_check(bot, message.from_user)   # ОП Flyer: если не пройдена, Flyer сам пришлёт каналы
+    return await flyer_check(bot, message.from_user, use_cache=not fresh)   # ОП Flyer: если не пройдена, Flyer сам пришлёт каналы
 
 
-async def gate_callback(call: CallbackQuery, bot: Bot) -> bool:
+async def gate_callback(call: CallbackQuery, bot: Bot, fresh: bool = False) -> bool:
     missing, _ = await check_access(bot, call.from_user.id)
     if missing:
         await call.answer("Сначала подпишись на каналы 👇")
         await bot.send_message(call.from_user.id, SUBSCRIBE_TEXT, reply_markup=subscribe_kb(missing))
         return False
-    if not await flyer_check(bot, call.from_user):
+    if not await flyer_check(bot, call.from_user, use_cache=not fresh):
         await call.answer("Сначала подпишись на каналы спонсоров 👇")
         return False
     return True
@@ -3007,13 +3008,6 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot, state: F
     missing, verified = await check_access(bot, tg_user.id, use_cache=False)
     already_member = not missing and verified
     user, is_new = await register_user(tg_user, referrer_id, was_member=already_member)
-
-    if is_new and user.referrer_id and already_member and ONLY_NEW_SUBSCRIBERS:
-        await safe_send(
-            bot, user.referrer_id,
-            f"По твоей ссылке зашёл {user_title(tg_user.username, tg_user.first_name, tg_user.id)}, "
-            f"но не засчитан: уже был подписан на каналы раньше.",
-        )
 
     if is_new and user.referrer_id and REF_TASKS_REQUIRED > 0 and not (already_member and ONLY_NEW_SUBSCRIBERS) \
             and not fake_reason(tg_user):
@@ -3692,7 +3686,7 @@ async def tasks_screen(message: Message, bot: Bot, state: FSMContext) -> None:
 @user_router.message(Command("bonus"))
 async def bonus_screen(message: Message, bot: Bot, state: FSMContext) -> None:
     await state.clear()
-    if not await gate_message(message, bot):
+    if not await gate_message(message, bot, fresh=True):
         return
     await register_user(message.from_user, None, was_member=True)
     if BONUS_REWARD <= 0:
@@ -3740,7 +3734,7 @@ async def withdraw_view(bot: Bot, user_id: int) -> tuple[str, InlineKeyboardMark
 @user_router.message(menu_button(BTN_WITHDRAW))
 async def withdraw_screen(message: Message, bot: Bot, state: FSMContext) -> None:
     await state.clear()
-    if not await gate_message(message, bot):
+    if not await gate_message(message, bot, fresh=True):
         return
     await register_user(message.from_user, None, was_member=True)
     text_, markup = await withdraw_view(bot, message.from_user.id)
@@ -3750,7 +3744,7 @@ async def withdraw_screen(message: Message, bot: Bot, state: FSMContext) -> None
 @user_router.callback_query(F.data == "withdraw")
 async def withdraw_callback(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
     await state.clear()
-    if not await gate_callback(call, bot):
+    if not await gate_callback(call, bot, fresh=True):
         return
     await call.answer()
     text_, markup = await withdraw_view(bot, call.from_user.id)
@@ -3885,7 +3879,7 @@ async def check_subscription(call: CallbackQuery, bot: Bot) -> None:
 
 @user_router.callback_query(F.data == "bonus_claim")
 async def bonus_claim(call: CallbackQuery, bot: Bot) -> None:
-    if not await gate_callback(call, bot):
+    if not await gate_callback(call, bot, fresh=True):
         return
     if BONUS_REWARD <= 0:
         await call.answer("Бонус сейчас выключен")
@@ -3938,7 +3932,7 @@ async def no_money_alert(call: CallbackQuery, total: int, available: int) -> Non
 
 @user_router.callback_query(F.data.startswith("wd:"))
 async def withdraw_request(call: CallbackQuery, bot: Bot) -> None:
-    if not await gate_callback(call, bot):
+    if not await gate_callback(call, bot, fresh=True):
         return
     amount = cb_int(call.data)
     if amount not in WITHDRAW_OPTIONS:
