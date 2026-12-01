@@ -361,6 +361,8 @@ try:
                                           "fa,ps,ar,am,so,sw,ha,yo,ig")
     SUPPORT_CONTACT = _env("SUPPORT_CONTACT", "@ewiqc") or "@ewiqc"
     FLYER_API_KEY = _env("FLYER_API_KEY")   # ключ Flyer (авто-ОП); пусто — Flyer выключен
+    FLYER_TASKS = _env_bool("FLYER_TASKS", True)                 # задания Flyer в разделе «Задания»
+    FLYER_TASK_REWARD = _env_money("FLYER_TASK_REWARD", 0.25)    # награда за 1 задание Flyer, ⭐
     WITHDRAW_MIN_REFS = max(0, _env_int("WITHDRAW_MIN_REFS", 3))
     PAYOUTS_URL = _env("PAYOUTS_URL", "https://t.me/Gromix10Stars")
     CHAT_URL = _env("CHAT_URL", "https://t.me/ChatGromix10Stars")
@@ -615,6 +617,18 @@ class GameRound(Base):
     value: Mapped[int] = mapped_column(Integer)    # что выпало
     payout: Mapped[int] = mapped_column(Integer)   # сколько вернули игроку (0 — проигрыш)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+
+
+class FlyerTaskDone(Base):
+    """Выполненные задания Flyer: одно задание (signature) — одна награда человеку."""
+    __tablename__ = "flyer_tasks_done"
+    __table_args__ = (UniqueConstraint("user_id", "signature", name="uq_flyer_tasks_done_user_sig"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    signature: Mapped[str] = mapped_column(String(255))
+    reward: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Setting(Base):
@@ -955,7 +969,9 @@ async def _task_counts(session, user_id: int) -> tuple[int, int]:
         ).group_by(TaskAction.status)
     )
     counts = {status: int(n) for status, n in rows}
-    return counts.get(A_DONE, 0) + counts.get(A_CONFIRMED, 0), counts.get(A_REVOKED, 0)
+    flyer_done = await session.scalar(
+        select(func.count()).select_from(FlyerTaskDone).where(FlyerTaskDone.user_id == user_id)) or 0
+    return counts.get(A_DONE, 0) + counts.get(A_CONFIRMED, 0) + int(flyer_done), counts.get(A_REVOKED, 0)
 
 
 async def task_counts(user_id: int) -> tuple[int, int]:
@@ -976,7 +992,31 @@ async def referral_list(user_id: int, limit: int = 10) -> list[tuple[User, int]]
             ).group_by(TaskAction.user_id)
         )
         counts = {uid: int(n) for uid, n in rows}
+        flyer_rows = await session.execute(
+            select(FlyerTaskDone.user_id, func.count()).where(
+                FlyerTaskDone.user_id.in_([u.id for u in users])).group_by(FlyerTaskDone.user_id))
+        for uid, n in flyer_rows:
+            counts[uid] = counts.get(uid, 0) + int(n)
         return [(u, counts.get(u.id, 0)) for u in users]
+
+
+async def flyer_tasks_total() -> int:
+    """Сколько звёзд выдано за задания Flyer (сотые ⭐) — для экономики."""
+    async with Session() as session:
+        return int(await session.scalar(select(func.coalesce(func.sum(FlyerTaskDone.reward), 0))) or 0)
+
+
+async def record_flyer_task(user_id: int, signature: str, reward: int) -> bool:
+    """Записывает выполненное задание Flyer и начисляет награду. False — за это задание уже платили."""
+    async with Session() as session:
+        session.add(FlyerTaskDone(user_id=user_id, signature=signature[:255], reward=reward))
+        await session.execute(update(User).where(User.id == user_id).values(balance=User.balance + reward))
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            return False
+        return True
 
 
 async def credit_referral(user_id: int, dry_run: bool = False) -> tuple[CreditResult, int | None]:
@@ -1103,6 +1143,8 @@ async def get_user_stats(user_id: int) -> UserStats | None:
                 TaskAction.user_id == user_id, TaskAction.status.in_((A_DONE, A_CONFIRMED))
             )
         )
+        tasks_done = (tasks_done or 0) + (await session.scalar(
+            select(func.count()).select_from(FlyerTaskDone).where(FlyerTaskDone.user_id == user_id)) or 0)
         waiting_where = [User.referrer_id == user_id, User.ref_counted.is_(False), User.is_banned.is_(False),
                          or_(User.ref_status.is_(None), User.ref_status != REF_FRAUD)]
         if ONLY_NEW_SUBSCRIBERS:
@@ -1155,6 +1197,7 @@ def _earnings():
         select(User.referrer_id.label("uid"), User.ref_reward.label("amount"))
         .where(User.referrer_id.is_not(None), User.ref_counted.is_(True), _not_revoked()),
         select(User.id.label("uid"), User.bonus_total.label("amount")).where(User.bonus_total > 0),
+        select(FlyerTaskDone.user_id.label("uid"), FlyerTaskDone.reward.label("amount")),
     ).subquery()
     return parts, func.sum(parts.c.amount).label("total")
 
@@ -2913,6 +2956,73 @@ async def flyer_check(bot: Bot, tg_user: TgUser, use_cache: bool = True) -> bool
     return False
 
 
+# ---------- Задания Flyer (показываются в разделе «Задания», когда своих заданий нет) ----------
+
+TASKS_CACHE_SECONDS = 60
+OPEN_STATUSES = ("incomplete", "abort")       # задание ещё не выполнено (или человек отписался)
+DONE_STATUSES = ("complete", "waiting")       # выполнено (waiting — Flyer ещё держит проверку)
+_tasks_cache: dict[int, tuple[float, list[dict]]] = {}
+
+
+def flyer_tasks_enabled() -> bool:
+    return bool(FLYER_API_KEY) and FLYER_TASKS
+
+
+async def flyer_get_tasks(bot: Bot, user_id: int, language_code: str | None = None) -> list[dict]:
+    """Невыполненные задания Flyer для человека. Любая ошибка — пустой список (бот работает дальше)."""
+    if not flyer_tasks_enabled():
+        return []
+    now = time.monotonic()
+    cached = _tasks_cache.get(user_id)
+    if cached and cached[0] > now:
+        return cached[1]
+    if _paused_until > now:
+        return []
+    params: dict = {"user_id": user_id, "limit": 10}
+    if language_code:
+        params["language_code"] = language_code
+    try:
+        result = await _request("get_tasks", params)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        log.warning("Flyer get_tasks не ответил: %s", e)
+        return []
+    if not isinstance(result, dict) or not isinstance(result.get("result"), list):
+        error = result.get("error") if isinstance(result, dict) else result
+        log.warning("Flyer get_tasks: %s", error)
+        await _alert_admins(bot, f"⚠️ <b>Flyer не отдаёт задания:</b> {escape(str(error))}\n\n"
+                                 "Возможно, для ключа не включены задания. Проверь в @FlyerServiceBot. "
+                                 "Выключить задания Flyer: переменная FLYER_TASKS=false.")
+        return []
+    tasks = [t for t in result["result"]
+             if isinstance(t, dict) and t.get("signature") and t.get("status", "incomplete") in OPEN_STATUSES]
+    if len(_tasks_cache) > 20_000:
+        _tasks_cache.clear()
+    _tasks_cache[user_id] = (now + TASKS_CACHE_SECONDS, tasks)
+    return tasks
+
+
+def flyer_forget_tasks(user_id: int) -> None:
+    _tasks_cache.pop(user_id, None)
+
+
+async def flyer_check_task(user_id: int, signature: str) -> str | None:
+    """Статус задания у Flyer: incomplete / waiting / complete / abort ... None — Flyer не ответил."""
+    if not FLYER_API_KEY:
+        return None
+    try:
+        result = await _request("check_task", {"signature": signature, "user_id": user_id})
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        log.warning("Flyer check_task не ответил: %s", e)
+        return None
+    if not isinstance(result, dict) or "result" not in result:
+        log.warning("Flyer check_task: %s", result.get("error") if isinstance(result, dict) else result)
+        return None
+    status = result["result"]
+    if isinstance(status, dict):
+        status = status.get("status")
+    return str(status) if status else None
+
+
 async def flyer_startup(bot: Bot) -> None:
     """При запуске проверяет ключ Flyer и пишет результат в лог (и админам, если ключ не работает)."""
     if not FLYER_API_KEY:
@@ -3430,7 +3540,7 @@ def signed(cents: int) -> str:
     return f"+{fmt(cents)}" if cents >= 0 else fmt(cents)
 
 
-def economy_text(e: Economy, checks: int = 0) -> str:
+def economy_text(e: Economy, checks: int = 0, flyer: int = 0) -> str:
     verdict = (f"✅ <b>Бот в плюсе на {fmt(e.profit)}⭐</b>" if e.profit >= 0
                else f"⚠️ <b>Бот в минусе на {fmt(-e.profit)}⭐</b>")
     rtps = [game_rtp(g) for g in GAMES.values()]
@@ -3459,7 +3569,8 @@ def economy_text(e: Economy, checks: int = 0) -> str:
         + (f"Бонусы к пополнениям (ушли в задания): {signed(-e.topup_bonus_spent)}⭐ "
            f"(выдано всего {fmt(e.topup_bonus_given)}⭐)\n" if e.topup_bonus_given or e.topup_bonus_spent else "")
         + (f"Чеки: {signed(-checks)}⭐\n" if checks else "")
-        + f"Ручные начисления и прочее: {signed(e.other + checks)}⭐\n\n"
+        + (f"Задания Flyer (Flyer платит тебе отдельно): {signed(-flyer)}⭐\n" if flyer else "")
+        + f"Ручные начисления и прочее: {signed(e.other + checks + flyer)}⭐\n\n"
         "<b>Настройки</b>\n"
         f"Подписчик: заказчик платит {fmt(SUB_TASK_PRICE)}⭐, исполнитель получает {fmt(SUB_TASK_REWARD)}⭐\n"
         f"Запуск бота: {fmt(BOT_TASK_PRICE)}⭐ → {fmt(BOT_TASK_REWARD)}⭐\n"
@@ -3488,12 +3599,12 @@ async def cmd_ping(message: Message, bot: Bot) -> None:
 @admin_router.callback_query(F.data == "adm_econ")
 async def adm_economy(call: CallbackQuery, bot: Bot) -> None:
     await call.answer()
-    await bot.send_message(call.from_user.id, economy_text(await get_economy(), await checks_total()))
+    await bot.send_message(call.from_user.id, economy_text(await get_economy(), await checks_total(), await flyer_tasks_total()))
 
 
 @admin_router.message(Command("economy"))
 async def cmd_economy(message: Message) -> None:
-    await message.answer(economy_text(await get_economy(), await checks_total()))
+    await message.answer(economy_text(await get_economy(), await checks_total(), await flyer_tasks_total()))
 
 
 # ---------- Модерация заданий ----------
@@ -3680,9 +3791,52 @@ def task_card(task: Task) -> tuple[str, InlineKeyboardMarkup]:
             [btn("⏭ Пропустить", f"tskip:{task.id}", style="danger")],
         )
     return text_, markup
+# Задания Flyer: что сейчас показано человеку и что он пропустил (в памяти)
+flyer_shown: dict[int, dict] = {}
+flyer_skipped: dict[int, set[str]] = {}
+
+
+def flyer_task_title(task: dict) -> str:
+    kind = str(task.get("task") or task.get("type") or "").lower()
+    name = task.get("name") or task.get("title") or ""
+    if "bot" in kind or "бот" in kind:
+        action = "Запусти бота"
+    elif "boost" in kind or "голос" in kind:
+        action = "Проголосуй за канал"
+    elif kind and "sub" not in kind and "channel" not in kind and "подпис" not in kind:
+        action = "Выполни задание"
+    else:
+        action = "Подпишись на канал"
+    return f"{action} <b>{escape(str(name))}</b>" if name else action
+
+
+async def flyer_task_card(bot: Bot, user_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
+    skipped = flyer_skipped.get(user_id, set())
+    tasks = [t for t in await flyer_get_tasks(bot, user_id) if t["signature"] not in skipped]
+    if not tasks:
+        return None
+    task = tasks[0]
+    flyer_shown[user_id] = task
+    links = [link for link in (task.get("links") or []) if isinstance(link, str) and link.startswith("http")]
+    if not links and isinstance(task.get("link"), str):
+        links = [task["link"]]
+    text_ = (
+        f"🎯 Задание от спонсора: {flyer_task_title(task)}, потом нажми «Проверить»\n"
+        f"Награда: <b>+{fmt(FLYER_TASK_REWARD)}⭐</b>\n"
+        "<i>Не отписывайся, иначе задание не засчитается.</i>"
+    )
+    rows = [[btn("🔗 Перейти" if len(links) == 1 else f"🔗 Ссылка {i}", url=link, style="primary")]
+            for i, link in enumerate(links[:3], start=1)]
+    rows.append([btn("✅ Проверить", "fdone", style="success"), btn("⏭ Пропустить", "fskip", style="danger")])
+    return text_, kb(*rows)
+
+
 async def show_task(bot: Bot, user_id: int, call: CallbackQuery | None = None, prefix: str = "") -> None:
     task = await find_next_task(bot, user_id)
-    if task is None:
+    flyer_card = await flyer_task_card(bot, user_id) if task is None else None
+    if task is None and flyer_card is not None:
+        text_, markup = prefix + flyer_card[0], flyer_card[1]
+    elif task is None:
         text_, markup = prefix + "🎯 Новых заданий пока нет — загляни чуть позже!", None
     else:
         text_, markup = task_card(task)
@@ -4258,6 +4412,46 @@ async def task_skip(call: CallbackQuery, bot: Bot) -> None:
     task_id = cb_int(call.data)
     if task_id:
         await skip_task(task_id, call.from_user.id)
+    await call.answer()
+    await show_task(bot, call.from_user.id, call)
+
+
+@user_router.callback_query(F.data == "fdone")
+async def flyer_task_confirm(call: CallbackQuery, bot: Bot) -> None:
+    if not await gate_callback(call, bot):
+        return
+    user_id = call.from_user.id
+    task = flyer_shown.get(user_id)
+    if task is None:
+        await call.answer("Это задание уже недоступно")
+        await show_task(bot, user_id, call)
+        return
+    status = await flyer_check_task(user_id, task["signature"])
+    if status is None:
+        await call.answer("Не получилось проверить задание. Попробуй через минуту.", show_alert=True)
+        return
+    if status not in DONE_STATUSES:
+        await call.answer("Задание ещё не выполнено 🙁\nВыполни его и нажми «Проверить» ещё раз.", show_alert=True)
+        return
+    flyer_shown.pop(user_id, None)
+    flyer_forget_tasks(user_id)
+    flyer_skipped.setdefault(user_id, set()).add(task["signature"])   # больше не показываем это задание
+    if await record_flyer_task(user_id, task["signature"], FLYER_TASK_REWARD):
+        await call.answer(f"+{fmt(FLYER_TASK_REWARD)}⭐")
+        await try_credit(bot, call.from_user)
+    else:
+        await call.answer("За это задание награда уже получена")
+    await show_task(bot, user_id, call)
+
+
+@user_router.callback_query(F.data == "fskip")
+async def flyer_task_skip(call: CallbackQuery, bot: Bot) -> None:
+    task = flyer_shown.pop(call.from_user.id, None)
+    if task is not None:
+        skipped = flyer_skipped.setdefault(call.from_user.id, set())
+        if len(skipped) > 200:
+            skipped.clear()
+        skipped.add(task["signature"])
     await call.answer()
     await show_task(bot, call.from_user.id, call)
 
