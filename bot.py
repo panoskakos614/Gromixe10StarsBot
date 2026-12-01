@@ -1221,6 +1221,24 @@ async def get_earned(user_id: int) -> int:
         return int(await session.scalar(select(total).where(parts.c.uid == user_id)) or 0)
 
 
+async def top_place(kind: str, user_id: int) -> tuple[int, int]:
+    """(место человека в топе, его значение). kind: bal — баланс, ref — друзья, earn — заработок."""
+    async with Session() as session:
+        if kind == "earn":
+            parts, total = _earnings()
+            totals = select(parts.c.uid.label("uid"), total).group_by(parts.c.uid).subquery()
+            mine = int(await session.scalar(select(totals.c.total).where(totals.c.uid == user_id)) or 0)
+            above = await session.scalar(
+                select(func.count()).select_from(totals).join(User, User.id == totals.c.uid)
+                .where(totals.c.total > mine, User.is_banned.is_(False), _not_admin()))
+        else:
+            column = User.balance if kind == "bal" else User.points
+            mine = int(await session.scalar(select(column).where(User.id == user_id)) or 0)
+            above = await session.scalar(select(func.count()).select_from(User).where(
+                column > mine, User.is_banned.is_(False), _not_admin()))
+        return int(above or 0) + 1, mine
+
+
 async def counted_friends(user_id: int) -> int:
     async with Session() as session:
         return int(await session.scalar(select(func.count()).select_from(User).where(
@@ -3931,38 +3949,45 @@ TOP_KINDS = {
     "ref": "👥 Топ по рефералам",
     "earn": "🏆 Топ по заработку",
 }
+TOP_TABS = {"bal": "💰 Баланс", "ref": "👥 Рефералы", "earn": "🏆 Заработок"}
 
 
 def tops_kb() -> InlineKeyboardMarkup:
+    """Кнопки входа в топы (на экранах «Информация» и «Статистика»)."""
     return kb([btn(TOP_KINDS["bal"], "top:bal")],
               [btn(TOP_KINDS["ref"], "top:ref"), btn(TOP_KINDS["earn"], "top:earn")])
 
 
+def top_tabs_kb(active: str) -> InlineKeyboardMarkup:
+    """Вкладки внутри топа: активная помечена ✓, внизу «Назад»."""
+    return kb([btn(f"{title} ✓" if kind == active else title, f"top:{kind}") for kind, title in TOP_TABS.items()],
+              [btn("← Назад", "top_back")])
+
+
+def _top_value(kind: str, value: int) -> str:
+    if kind == "ref":
+        return f"{value} {plural(value, 'друг', 'друга', 'друзей')}"
+    stars = str(value // 100) if value % 100 == 0 else f"{value / 100:.2f}"   # 353 или 220.40, как на скрине
+    return f"{stars} ⭐"
+
+
 async def top_text(kind: str, user_id: int) -> str:
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-    rows: list[tuple[User, str]] = []
     if kind == "bal":
-        rows = [(u, f"{fmt(u.balance)}⭐") for u in await get_top_balance(10)]
-        wallet = await get_wallet(user_id)
-        mine = f"{fmt(wallet.balance)}⭐"
+        rows = [(u, u.balance) for u in await get_top_balance(10)]
     elif kind == "earn":
-        rows = [(u, f"{fmt(amount)}⭐") for u, amount in await get_top_earnings(10)]
-        mine = f"{fmt(await get_earned(user_id))}⭐"
+        rows = list(await get_top_earnings(10))
     else:
         kind = "ref"
-        rows = [(u, f"{u.points} {plural(u.points, 'друг', 'друга', 'друзей')}") for u in await get_top(10)]
-        have = await counted_friends(user_id)
-        mine = f"{have} {plural(have, 'друг', 'друга', 'друзей')}"
-    lines = [f"<b>{TOP_KINDS[kind]}</b>"]
-    if kind == "earn":
-        lines.append("<i>задания, друзья и бонусы</i>")
-    lines.append("")
+        rows = [(u, u.points) for u in await get_top(10)]
+    lines = [f"<b>{TOP_KINDS[kind]}</b>", ""]
     if rows:
-        lines += [f"{medals.get(i, f'{i}.')} {user_title(u.username, u.first_name, u.id)} — {value}"
+        lines += [f"{medals.get(i, f'{i}.')} {user_title(u.username, u.first_name, u.id)} — {_top_value(kind, value)}"
                   for i, (u, value) in enumerate(rows, start=1)]
     else:
         lines.append("Пока пусто — стань первым!")
-    lines.append(f"\nУ тебя: <b>{mine}</b>")
+    place, mine = await top_place(kind, user_id)
+    lines.append(f"\n🎉 Ты на {place} месте — {_top_value(kind, mine)}")
     return "\n".join(lines)
 
 
@@ -3972,7 +3997,7 @@ async def top_referrers(message: Message, bot: Bot, state: FSMContext) -> None:
     await state.clear()
     if not await gate_message(message, bot):
         return
-    await message.answer(await top_text("ref", message.from_user.id), reply_markup=tops_kb())
+    await message.answer(await top_text("ref", message.from_user.id), reply_markup=top_tabs_kb("ref"))
 
 
 @user_router.callback_query(F.data == "top")
@@ -3980,11 +4005,13 @@ async def top_referrers(message: Message, bot: Bot, state: FSMContext) -> None:
 async def top_callback(call: CallbackQuery, bot: Bot) -> None:
     await call.answer()
     kind = (call.data or "").partition(":")[2] or "ref"
+    if kind not in TOP_KINDS:
+        kind = "ref"
     text_ = await top_text(kind, call.from_user.id)
     if call.data == "top":   # старая кнопка — новым сообщением
-        await bot.send_message(call.from_user.id, text_, reply_markup=tops_kb())
+        await bot.send_message(call.from_user.id, text_, reply_markup=top_tabs_kb(kind))
     else:
-        await edit_or_send(call, bot, text_, tops_kb())
+        await edit_or_send(call, bot, text_, top_tabs_kb(kind))
 
 
 @user_router.message(menu_button(BTN_TASKS))
@@ -4827,12 +4854,9 @@ async def bot_task_forward(message: Message, bot: Bot) -> None:
 
 # ---------- Информация ----------
 
-@user_router.message(menu_button(BTN_INFO))
-@user_router.message(Command("info"))
-async def info_screen(message: Message, state: FSMContext) -> None:
-    await state.clear()
+async def info_text() -> str:
     start, users, paid = await get_bot_info()
-    await message.answer(
+    return (
         "ℹ️ <b>Информация</b>\n\n"
         f"🚀 Старт бота: <b>{start.strftime('%d.%m.%Y') if start else '—'}</b>\n"
         f"👥 Всего пользователей: <b>{users}</b>\n"
@@ -4840,9 +4864,22 @@ async def info_screen(message: Message, state: FSMContext) -> None:
         + (f"💸 Канал выплат — {escape(PAYOUTS_URL)}\n" if PAYOUTS_URL else "")
         + (f"💬 Чат бота — {escape(CHAT_URL)}\n" if CHAT_URL else "")
         + ("\n" if PAYOUTS_URL or CHAT_URL else "")
-        + "Правила — /terms",
-        reply_markup=tops_kb(),
+        + "Правила — /terms"
     )
+
+
+@user_router.message(menu_button(BTN_INFO))
+@user_router.message(Command("info"))
+async def info_screen(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(await info_text(), reply_markup=tops_kb())
+
+
+@user_router.callback_query(F.data == "top_back")
+async def top_back(call: CallbackQuery, bot: Bot) -> None:
+    """«← Назад» из топа — обратно на «Информацию»."""
+    await call.answer()
+    await edit_or_send(call, bot, await info_text(), tops_kb())
 
 
 # ============================================================================
