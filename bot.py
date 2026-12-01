@@ -47,6 +47,8 @@
     REF_FILTER_LANG       не засчитывать друзей с языком «дешёвых» стран (true); список — BLOCKED_LANGS
                           (hi,bn,ur,id,vi,fa,ar,...). Всё это можно менять в админке: 🛡 Фильтры друзей
     SUPPORT_CONTACT       контакт для вопросов по оплате (по умолчанию @ewiqc)
+    FLOWLY_API_KEY        ключ Flowly (flowly.guru → карточка бота → Интеграция) — ещё одна ОП спонсоров;
+                          пусто — Flowly выключен. FLOWLY_OFFERS — сколько каналов показывать за раз (3)
     FLYER_API_KEY         ключ Flyer для автоматической ОП (@FlyerServiceBot → Интеграция; пусто — Flyer выключен)
     WITHDRAW_MIN_REFS     сколько друзей нужно пригласить, чтобы выводить звёзды (3, 0 = без условия).
                           Для вывода считаются все пришедшие по ссылке, даже без награды за них
@@ -361,6 +363,8 @@ try:
                                           "fa,ps,ar,am,so,sw,ha,yo,ig")
     SUPPORT_CONTACT = _env("SUPPORT_CONTACT", "@ewiqc") or "@ewiqc"
     FLYER_API_KEY = _env("FLYER_API_KEY")   # ключ Flyer (авто-ОП); пусто — Flyer выключен
+    FLOWLY_API_KEY = _env("FLOWLY_API_KEY")                      # ключ Flowly (ещё одна ОП); пусто — выключен
+    FLOWLY_OFFERS = min(10, max(1, _env_int("FLOWLY_OFFERS", 3)))  # сколько каналов Flowly показывать за раз
     FLYER_TASKS = _env_bool("FLYER_TASKS", True)                 # задания Flyer в разделе «Задания»
     FLYER_TASK_REWARD = _env_money("FLYER_TASK_REWARD", 0.25)    # награда за 1 задание Flyer, ⭐
     WITHDRAW_MIN_REFS = max(0, _env_int("WITHDRAW_MIN_REFS", 3))
@@ -376,6 +380,7 @@ try:
     REF_TASKS_REQUIRED = max(0, _env_int("REF_TASKS_REQUIRED", 5))
     GAMES_ENABLED = _env_bool("GAMES_ENABLED", True)
     GAME_MIN_BET = _env_money("GAME_MIN_BET", 0.5)
+    FREE_SPIN_BET = _env_money("FREE_SPIN_BET", 0.25)   # бесплатный спин в слотах раз в сутки (ставка за счёт бота; 0 — выкл)
     GAME_MAX_BET = _env_money("GAME_MAX_BET", 25)
     if GAME_MIN_BET < 1 or GAME_MAX_BET < GAME_MIN_BET:
         raise ConfigError("GAME_MIN_BET должна быть больше 0, а GAME_MAX_BET — не меньше GAME_MIN_BET")
@@ -487,6 +492,7 @@ class User(Base):
     points: Mapped[int] = mapped_column(Integer, default=0, index=True)  # засчитанные друзья (для топа)
     balance: Mapped[int] = mapped_column(Integer, default=0)  # баланс в сотых долях ⭐
     bonus_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # когда брал бонус
+    free_spin_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # бесплатный спин в слотах
     game_bet: Mapped[int] = mapped_column(Integer, default=100)  # ставка в играх, сотые ⭐
     bonus_total: Mapped[int] = mapped_column(Integer, default=0)  # сколько всего получил бонусов дня
     bonus_balance: Mapped[int] = mapped_column(Integer, default=0)  # бонусные ⭐ от пополнений — только на задания
@@ -685,6 +691,7 @@ NEW_USER_COLUMNS = {
     "ref_reward": "0",
     "balance": "0",
     "bonus_at": None,
+    "free_spin_at": None,
     "game_bet": "100",
     "bonus_total": "0",
     "bonus_balance": "0",
@@ -1507,6 +1514,28 @@ async def finish_round(user_id: int, game: str, bet: int, value: int, payout: in
         if payout:
             await session.execute(update(User).where(User.id == user_id).values(balance=User.balance + payout))
         await session.commit()
+
+
+async def claim_free_spin(user_id: int) -> bool:
+    """Атомарно отмечает бесплатный спин, если с прошлого прошло 24 часа."""
+    async with Session() as session:
+        now = utcnow()
+        result = await session.execute(
+            update(User).where(User.id == user_id, or_(User.free_spin_at.is_(None),
+                                                         User.free_spin_at <= now - timedelta(hours=24)))
+            .values(free_spin_at=now)
+        )
+        await session.commit()
+        return result.rowcount == 1
+
+
+async def free_spin_left(user_id: int) -> timedelta | None:
+    """Сколько ждать до следующего бесплатного спина (None — можно крутить сейчас)."""
+    async with Session() as session:
+        last = await session.scalar(select(User.free_spin_at).where(User.id == user_id))
+    if last is None or last <= utcnow() - timedelta(hours=24):
+        return None
+    return last + timedelta(hours=24) - utcnow()
 
 
 async def get_bot_info() -> tuple[datetime | None, int, int]:
@@ -3069,6 +3098,141 @@ async def flyer_close() -> None:
 
 
 # ============================================================================
+# FLOWLY: Flowly — ещё одна обязательная подписка (ОП) от рекламного сервиса Flowly (flowly.guru).
+# ============================================================================
+
+FLOWLY_URL = "https://flowly.guru/api/v1"
+FLOWLY_TIMEOUT = 5
+FLOWLY_CACHE = 300       # кто прошёл — 5 минут не спрашиваем снова
+FLOWLY_PAUSE = 30       # Flowly не отвечает — 30 секунд пропускаем всех
+
+FLOWLY_TEXT = ("🔒 <b>Последний шаг</b>\n\n"
+               "Подпишись на каналы спонсоров ниже, а потом нажми «✅ Проверить» 👇")
+
+_flowly_passed: dict[int, float] = {}
+_flowly_paused_until = 0.0
+_flowly_last_alert = -3600.0
+_flowly_session: aiohttp.ClientSession | None = None
+
+
+def flowly_enabled() -> bool:
+    return bool(FLOWLY_API_KEY)
+
+
+async def _flowly_post(method: str, body: dict) -> tuple[int, dict]:
+    global _flowly_session
+    if _flowly_session is None or _flowly_session.closed:
+        _flowly_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=FLOWLY_TIMEOUT))
+    async with _flowly_session.post(f"{FLOWLY_URL}/{method}", json=body, headers={"Auth": FLOWLY_API_KEY}) as response:
+        try:
+            data = await response.json(content_type=None)
+        except ValueError:
+            data = {}
+        return response.status, data if isinstance(data, dict) else {}
+
+
+async def _flowly_alert(bot: Bot, text_: str) -> None:
+    """Предупреждение админам о проблеме с Flowly — не чаще раза в час."""
+    global _flowly_last_alert
+    now = time.monotonic()
+    if now - _flowly_last_alert < 3600:
+        return
+    _flowly_last_alert = now
+    await notify_admins(bot, text_)
+
+
+def flowly_offers_kb(offers: list[dict]) -> InlineKeyboardMarkup:
+    rows = []
+    for offer in offers[:10]:
+        icon = "🤖" if offer.get("type") == "bot" else "📢"
+        name = str(offer.get("name") or "Спонсор")[:30]
+        rows.append([btn(f"{icon} {name}", url=offer["link"], style="primary")])
+    rows.append([btn("✅ Проверить", "flowly_check", style="success")])
+    return kb(*rows)
+
+
+async def flowly_offers(bot: Bot, tg_user: TgUser) -> list[dict] | None:
+    """Каналы Flowly, на которые человек ещё не подписан. [] — всё пройдено, None — Flowly недоступен."""
+    global _flowly_paused_until
+    body = {
+        "tg_user_id": tg_user.id,
+        "lang": (tg_user.language_code or "ru").split("-")[0],
+        "is_premium": bool(tg_user.is_premium),
+        "offers_limit": FLOWLY_OFFERS,
+    }
+    try:
+        status, result = await _flowly_post("offers", body)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("Flowly не ответил (%s) — %s сек пропускаем без проверки", e, FLOWLY_PAUSE)
+        _flowly_paused_until = time.monotonic() + FLOWLY_PAUSE
+        return None
+    if status >= 400:
+        log.warning("Flowly /offers: HTTP %s %s", status, result)
+        if status == 401:
+            await _flowly_alert(bot, "⚠️ <b>Flowly: ключ не принят (401).</b>\n\nПроверь FLOWLY_API_KEY в Railway → "
+                                     "Variables и что бот прошёл модерацию на flowly.guru. Пока ОП Flowly не работает.")
+        return None
+    if result.get("status") != "not_ok":       # ok — всё выполнено, no_offers — показывать нечего
+        return []
+    return [o for o in result.get("offers") or []
+            if isinstance(o, dict) and not o.get("subscribed") and str(o.get("link", "")).startswith("http")]
+
+
+async def flowly_check(bot: Bot, tg_user: TgUser, use_cache: bool = True, send: bool = True) -> bool:
+    """True — можно пускать дальше. False — есть каналы Flowly (бот уже прислал их человеку)."""
+    if not FLOWLY_API_KEY or tg_user.is_bot:
+        return True
+    now = time.monotonic()
+    if use_cache and _flowly_passed.get(tg_user.id, 0) > now:
+        return True
+    if _flowly_paused_until > now:
+        return True
+    offers = await flowly_offers(bot, tg_user)
+    if offers is None:
+        return True
+    if not offers:
+        if len(_flowly_passed) > 50_000:
+            for user_id, until in list(_flowly_passed.items()):
+                if until <= now:
+                    del _flowly_passed[user_id]
+        _flowly_passed[tg_user.id] = now + FLOWLY_CACHE
+        return True
+    _flowly_passed.pop(tg_user.id, None)
+    if send:
+        await safe_send(bot, tg_user.id, FLOWLY_TEXT, reply_markup=flowly_offers_kb(offers))
+    return False
+
+
+async def flowly_startup(bot: Bot) -> None:
+    """При запуске проверяет ключ Flowly (GET /balance) и пишет результат в лог."""
+    if not FLOWLY_API_KEY:
+        log.info("Flowly выключен (нет FLOWLY_API_KEY)")
+        return
+    global _flowly_session
+    if _flowly_session is None or _flowly_session.closed:
+        _flowly_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=FLOWLY_TIMEOUT))
+    try:
+        async with _flowly_session.get(f"{FLOWLY_URL}/balance", headers={"Auth": FLOWLY_API_KEY}) as response:
+            data = await response.json(content_type=None)
+            status = response.status
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        log.warning("Не удалось связаться с Flowly при запуске: %s", e)
+        return
+    if status >= 400:
+        log.warning("Flowly: ключ не работает (HTTP %s): %s", status, data)
+        await _flowly_alert(bot, f"⚠️ <b>Flowly: ключ не работает</b> (HTTP {status}).\n\n"
+                                 f"{escape(str(data))[:300]}\n\nПроверь FLOWLY_API_KEY в Railway → Variables.")
+        return
+    if isinstance(data, dict):
+        log.info("Flowly подключён: заработано ботом %s %s", data.get("earned_by_bot"), data.get("currency", ""))
+
+
+async def flowly_close() -> None:
+    if _flowly_session is not None and not _flowly_session.closed:
+        await _flowly_session.close()
+
+
+# ============================================================================
 # USER_START: Пользователь: роутер, состояния форм, /start, засчитывание друга, оплата Stars.
 # ============================================================================
 
@@ -3101,7 +3265,9 @@ async def gate_message(message: Message, bot: Bot, fresh: bool = False) -> bool:
     if missing:
         await message.answer(SUBSCRIBE_TEXT, reply_markup=subscribe_kb(missing))
         return False
-    return await flyer_check(bot, message.from_user, use_cache=not fresh)   # ОП Flyer: если не пройдена, Flyer сам пришлёт каналы
+    # ОП Flyer (если не пройдена, Flyer сам пришлёт каналы), потом ОП Flowly (каналы пришлёт бот)
+    return (await flyer_check(bot, message.from_user, use_cache=not fresh)
+            and await flowly_check(bot, message.from_user, use_cache=not fresh))
 
 
 async def gate_callback(call: CallbackQuery, bot: Bot, fresh: bool = False) -> bool:
@@ -3110,7 +3276,8 @@ async def gate_callback(call: CallbackQuery, bot: Bot, fresh: bool = False) -> b
         await call.answer("Сначала подпишись на каналы 👇")
         await bot.send_message(call.from_user.id, SUBSCRIBE_TEXT, reply_markup=subscribe_kb(missing))
         return False
-    if not await flyer_check(bot, call.from_user, use_cache=not fresh):
+    if not (await flyer_check(bot, call.from_user, use_cache=not fresh)
+            and await flowly_check(bot, call.from_user, use_cache=not fresh)):
         await call.answer("Сначала подпишись на каналы спонсоров 👇")
         return False
     return True
@@ -3297,7 +3464,7 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot, state: F
             check_note = "\n\n🧾 Звёзды по чеку начислятся сразу после проверки подписки."
         await message.answer(SUBSCRIBE_TEXT + check_note, reply_markup=subscribe_kb(missing))
         return
-    if not await flyer_check(bot, tg_user):   # ОП Flyer: каналы спонсоров Flyer пришлёт сам
+    if not (await flyer_check(bot, tg_user) and await flowly_check(bot, tg_user)):   # ОП спонсоров (Flyer, Flowly)
         if check_code:
             _pending_checks[tg_user.id] = check_code
         return
@@ -3372,11 +3539,13 @@ def slot_reels(value: int) -> tuple[int, int, int]:
 
 
 def slot_multiplier(value: int) -> int:
-    left, mid, right = slot_reels(value)
-    if left == mid == right == SLOT_SEVEN:
-        return 700                     # 7️⃣7️⃣7️⃣
-    if left == mid == right:
-        return 300                     # три одинаковых
+    reels = slot_reels(value)
+    if reels.count(SLOT_SEVEN) == 3:
+        return 2000                    # 7️⃣7️⃣7️⃣
+    if reels[0] == reels[1] == reels[2]:
+        return 600                     # три одинаковых
+    if reels.count(SLOT_SEVEN) == 2:
+        return 200                     # два 7️⃣
     return 0
 
 
@@ -3396,20 +3565,20 @@ class Game:
 GAMES: dict[str, Game] = {
     "slots": Game(
         "slots", "🎰", "Слоты", "Крутить", "🎰 Крути барабаны и собирай выигрышную комбинацию",
-        "7️⃣7️⃣7️⃣ — ×7\nТри одинаковых — ×3",
+        "7️⃣7️⃣7️⃣ — ×20\nТри одинаковых — ×6\nДва 7️⃣ — ×2",
         64, {v: slot_multiplier(v) for v in range(1, 65) if slot_multiplier(v)}, 2.2,
     ),
     "dice": Game(
         "dice", "🎲", "Кости", "Бросить", "🎲 Бросай кубик: выигрывают 4, 5 и 6",
-        "6 — ×2\n5 — ×1.3\n4 — ×1.1", 6, {6: 200, 5: 130, 4: 110}, 3.5,
+        "6 — ×2.5\n5 — ×1.7\n4 — ×1.1", 6, {6: 250, 5: 170, 4: 110}, 3.5,
     ),
     "basket": Game(
-        "basket", "🏀", "Баскетбол", "Бросить", "🏀 Попади мячом в кольцо чисто, без касания",
-        "Чистое попадание — ×2.5", 5, {5: 250}, 4.0,
+        "basket", "🏀", "Баскетбол", "Бросить", "🏀 Попади мячом в кольцо",
+        "Попадание в кольцо — ×2.2", 5, {4: 220, 5: 220}, 4.0,
     ),
     "bowling": Game(
         "bowling", "🎳", "Боулинг", "Бросить", "🎳 Сбей все кегли одним броском",
-        "Страйк — ×3", 6, {6: 300}, 3.5,
+        "Страйк — ×5", 6, {6: 500}, 3.5,
     ),
 }
 GAME_WAIT_FACTOR = 1.0   # 0 — не ждать анимацию (для тестов)
@@ -3503,7 +3672,7 @@ async def admin_menu_kb() -> InlineKeyboardMarkup:
         [btn("📄 Выгрузка CSV", "adm_export"), btn("🚫 Бан / разбан", "adm_ban")],
         [btn("📊 Экономика", "adm_econ", style="success"), btn("✨ Премиум-эмодзи", "adm_emoji")],
         [btn("🧾 Чеки", "adm_checks"), btn("⚡ Скорость бота", "adm_ping")],
-        [btn("🛡 Фильтры друзей", "adm_filters")],
+        [btn("🛡 Фильтры друзей", "adm_filters"), btn("🎮 Рассылка про игры", "adm_games_news")],
     )
 
 
@@ -4191,9 +4360,9 @@ async def check_subscription(call: CallbackQuery, bot: Bot) -> None:
                 pass
         return
 
-    if not await flyer_check(bot, call.from_user):
-        # свои каналы пройдены, осталась ОП Flyer — Flyer сам прислал каналы спонсоров
-        await call.answer("✅ Готово! Осталось подписаться на каналы спонсоров — потом нажми /start")
+    if not (await flyer_check(bot, call.from_user) and await flowly_check(bot, call.from_user)):
+        # свои каналы пройдены, осталась ОП спонсоров — каналы уже присланы (Flyer присылает сам, Flowly — бот)
+        await call.answer("✅ Готово! Осталось подписаться на каналы спонсоров 👇")
         if isinstance(call.message, Message):
             try:
                 await call.message.delete()
@@ -4215,6 +4384,15 @@ async def check_subscription(call: CallbackQuery, bot: Bot) -> None:
         reply_markup=main_menu(),
     )
     await redeem_pending_check(bot, call.from_user)
+
+
+@user_router.callback_query(F.data == "flowly_check")
+async def flowly_recheck(call: CallbackQuery, bot: Bot) -> None:
+    """Кнопка «✅ Проверить» под каналами Flowly."""
+    if not await flowly_check(bot, call.from_user, use_cache=False, send=False):
+        await call.answer("Ты подписался не на все каналы 🙁\nПодпишись и нажми ещё раз.", show_alert=True)
+        return
+    await check_subscription(call, bot)   # остальные проверки + приветствие + засчитывание друга
 
 
 # ---------- Ежедневный бонус ----------
@@ -4895,12 +5073,19 @@ class GameForm(StatesGroup):
 BET_PRESETS = [50, 100, 200, 500, 1000, 2500]  # сотые ⭐
 BIG_WIN_ALERT = 5000                           # о выигрышах от 50⭐ сообщаем админу
 _playing: set[int] = set()                     # кто сейчас ждёт результат — второй раз нажать нельзя
-GAMES_TEXT = "🎮 <b>Игры</b>\n\nСтавка — с баланса, выигрыш — сразу на баланс.\nВыбери игру 👇"
+GAMES_TEXT = (
+    "🎮 <b>Игры</b>\n\n"
+    "Ставка — с баланса, выигрыш — сразу на баланс.\n"
+    "🎰 7️⃣7️⃣7️⃣ — <b>×20</b> · 🎳 страйк — <b>×5</b> · 🎲 шестёрка — <b>×2.5</b>\n"
+    + (f"🎁 Каждый день — <b>бесплатный спин</b> в слотах на {fmt(FREE_SPIN_BET)}⭐!\n" if FREE_SPIN_BET else "")
+    + "Кубики бросает сам Telegram — результат честный.\n\nВыбери игру 👇"
+)
 
 
 def games_menu_kb() -> InlineKeyboardMarkup:
     b = [btn(f"{g.emoji} {g.title}", f"game:{g.key}") for g in GAMES.values()]
-    return kb(b[0:2], b[2:4])
+    free = [btn("🎁 Бесплатный спин", "gfree", style="success")] if FREE_SPIN_BET else []
+    return kb(free, b[0:2], b[2:4])
 
 
 def game_from(data: str | None) -> Game | None:
@@ -5066,6 +5251,50 @@ async def game_play(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
         if payout >= BIG_WIN_ALERT:
             await notify_admins(bot, f"🎮 Крупный выигрыш: {user_link(user, user_id)} — {game.title}, "
                                      f"ставка {fmt(bet)}⭐, выигрыш {fmt(payout)}⭐")
+    finally:
+        _playing.discard(user_id)
+
+
+# ---------- Бесплатный спин раз в сутки ----------
+
+@user_router.callback_query(F.data == "gfree")
+async def free_spin(call: CallbackQuery, bot: Bot, state: FSMContext) -> None:
+    game = GAMES["slots"]
+    user_id = call.from_user.id
+    if not GAMES_ENABLED or not FREE_SPIN_BET:
+        await call.answer("Бесплатных спинов сейчас нет")
+        return
+    if user_id in _playing:
+        await call.answer("Подожди, прошлая игра ещё идёт ⏳")
+        return
+    _playing.add(user_id)
+    try:
+        if not await gate_callback(call, bot, fresh=True):
+            return
+        await state.clear()
+        await register_user(call.from_user, None, was_member=True)
+        if not await claim_free_spin(user_id):
+            left = await free_spin_left(user_id)
+            hours, minutes = (divmod(int(left.total_seconds()) // 60, 60) if left else (0, 0))
+            await call.answer(f"Бесплатный спин уже был сегодня 🙂\nСледующий через {hours} ч {minutes} мин.",
+                              show_alert=True)
+            return
+        await call.answer()
+        try:
+            dice_message = await bot.send_dice(user_id, emoji=game.emoji)
+        except TelegramAPIError:
+            return
+        value = dice_message.dice.value if dice_message.dice else 0
+        multiplier = game.payouts.get(value, 0)
+        payout = FREE_SPIN_BET * multiplier // 100
+        await finish_round(user_id, game.key, 0, value, payout)   # ставка 0 — спин за счёт бота
+        await asyncio.sleep(game.delay * GAME_WAIT_FACTOR)
+        if payout:
+            prefix = f"🎁🎉 <b>Бесплатный спин принёс +{fmt(payout)}⭐</b> (×{fmt(multiplier)})\n\n"
+        else:
+            prefix = "🎁 Бесплатный спин не сыграл — приходи завтра за новым!\n\n"
+        text_, markup = await game_screen(user_id, game, prefix)
+        await bot.send_message(user_id, text_, reply_markup=markup)
     finally:
         _playing.discard(user_id)
 
@@ -5426,6 +5655,34 @@ async def adm_broadcast_confirm(call: CallbackQuery, state: FSMContext, bot: Bot
     await call.answer()
     await edit_or_send(call, bot, "🚀 Рассылка запущена. Пришлю отчёт, когда закончу.")
     _run_in_background(run_broadcast(bot, call.from_user.id, data["from_chat_id"], data["message_id"]))
+
+
+def games_news_text() -> str:
+    """Готовый текст рассылки про новые выигрыши — проценты берутся из настоящих таблиц игр."""
+    rtps = [game_rtp(g) for g in GAMES.values()]
+    lines = ["🎮 <b>Игры стали щедрее!</b>\n", "Мы подняли выигрыши во всех играх:"]
+    lines += [f"{g.emoji} {g.title}: {g.rules.replace(chr(10), ', ')}" for g in GAMES.values()]
+    if FREE_SPIN_BET:
+        lines.append(f"\n🎁 <b>Новое:</b> каждый день бесплатный спин в слотах на {fmt(FREE_SPIN_BET)}⭐!")
+    lines.append(f"\nТеперь игры возвращают игрокам в среднем {min(rtps):.0f}–{max(rtps):.0f}% ставок. "
+                 "Кубики бросает сам Telegram — результат честный.")
+    lines.append("\nЖми «🎮 Игры» в меню 👇")
+    return "\n".join(lines)
+
+
+@admin_router.callback_query(F.data == "adm_games_news")
+async def adm_games_news(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    """Готовая рассылка: показываем админу текст и спрашиваем, отправлять ли всем."""
+    await call.answer()
+    preview = await bot.send_message(call.from_user.id, games_news_text())
+    await state.update_data(from_chat_id=preview.chat.id, message_id=preview.message_id)
+    await state.set_state(Broadcast.confirm)
+    await bot.send_message(
+        call.from_user.id,
+        "👆 Так сообщение увидят пользователи. Отправляем?",
+        reply_markup=kb([btn("✅ Отправить всем", "bc_confirm", style="success"),
+                         btn("❌ Отмена", "bc_cancel", style="danger")]),
+    )
 
 
 async def run_broadcast(bot: Bot, admin_id: int, from_chat_id: int, message_id: int) -> None:
@@ -5952,6 +6209,7 @@ async def main() -> None:
     ])
     await check_channel_access(bot)
     await flyer_startup(bot)
+    await flowly_startup(bot)
     await load_ref_filters()
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS пустой — админ-панель никому не доступна.")
@@ -5980,6 +6238,7 @@ async def main() -> None:
         await dp.start_polling(bot)
     finally:
         await flyer_close()
+        await flowly_close()
         await bot.session.close()
         await engine.dispose()
 
