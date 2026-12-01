@@ -963,6 +963,22 @@ async def task_counts(user_id: int) -> tuple[int, int]:
         return await _task_counts(session, user_id)
 
 
+async def referral_list(user_id: int, limit: int = 10) -> list[tuple[User, int]]:
+    """Последние пришедшие по ссылке и сколько заданий каждый выполнил."""
+    async with Session() as session:
+        users = list(await session.scalars(
+            select(User).where(User.referrer_id == user_id).order_by(User.created_at.desc()).limit(limit)))
+        if not users:
+            return []
+        rows = await session.execute(
+            select(TaskAction.user_id, func.count()).where(
+                TaskAction.user_id.in_([u.id for u in users]), TaskAction.status.in_((A_DONE, A_CONFIRMED))
+            ).group_by(TaskAction.user_id)
+        )
+        counts = {uid: int(n) for uid, n in rows}
+        return [(u, counts.get(u.id, 0)) for u in users]
+
+
 async def credit_referral(user_id: int, dry_run: bool = False) -> tuple[CreditResult, int | None]:
     """Засчитывает пользователя пригласившему (только один раз). Возвращает (результат, id пригласившего).
     dry_run=True — только проверить условия, ничего не записывая."""
@@ -3684,11 +3700,7 @@ async def show_task(bot: Bot, user_id: int, call: CallbackQuery | None = None, p
 
 # ---------- Главное меню ----------
 
-def ref_tasks_note() -> str:
-    if not REF_TASKS_REQUIRED:
-        return ""
-    return f" и выполнит {REF_TASKS_REQUIRED} {plural(REF_TASKS_REQUIRED, 'задание', 'задания', 'заданий')}"
-
+REF_LIST_LIMIT = 10   # сколько последних друзей показывать на экране «Заработать»
 
 @user_router.message(menu_button(BTN_EARN, OLD_BTN_LINK))
 @user_router.message(Command("link"))
@@ -3697,25 +3709,45 @@ async def earn_screen(message: Message, bot: Bot, state: FSMContext) -> None:
     if not await gate_message(message, bot):
         return
     await register_user(message.from_user, None, was_member=True)
-    link = await ref_link(bot, message.from_user.id)
-    stats = await get_user_stats(message.from_user.id)
-    notes = []
-    if ONLY_NEW_SUBSCRIBERS:
-        notes.append("уже подписанные раньше не считаются")
-    if HOLD_HOURS > 0:
-        notes.append(f"отписка раньше {hold_period()} — награда спишется")
-    notes_line = "; ".join(notes)
-    notes_text = f"\n<i>{notes_line[:1].upper()}{notes_line[1:]}.</i>" if notes else ""
+    user_id = message.from_user.id
+    link = await ref_link(bot, user_id)
+    stats = await get_user_stats(user_id)
+    wallet = await get_wallet(user_id)
+    friends = await referral_list(user_id, REF_LIST_LIMIT)
+
+    if REF_TASKS_REQUIRED > 0:
+        condition = (f"└ И выполнить {REF_TASKS_REQUIRED} "
+                     f"{plural(REF_TASKS_REQUIRED, 'задание', 'задания', 'заданий')} от спонсоров")
+    else:
+        condition = "└ И подписаться на каналы"
+    lines = [
+        "Зарабатывай звёзды, приглашая друзей по своей реферальной ссылке 🔗\n",
+        f"├ За приглашённого друга — {fmt(REF_REWARD)} ⭐",
+        "├ Друг должен перейти по твоей ссылке",
+        condition,
+        f"\n🔗 Твоя ссылка:\n{link}\n",
+        f"👥 Всего приглашено: {stats.invited_total}",
+        f"✅ Засчитано: {stats.invited_counted}\n",
+    ]
+    if friends:
+        lines.append("👥 Кто пришёл по твоей ссылке:")
+        for i, (friend, done) in enumerate(friends):
+            branch = "└" if i == len(friends) - 1 and stats.invited_total <= len(friends) else "├"
+            lines.append(f"{branch} {user_title(friend.username, friend.first_name, friend.id)} — "
+                         f"{done} {plural(done, 'задание', 'задания', 'заданий')}")
+        if stats.invited_total > len(friends):
+            lines.append(f"└ …и ещё {stats.invited_total - len(friends)}")
+    else:
+        lines.append("👥 По твоей ссылке пока никто не пришёл — отправь её друзьям 👇")
+    lines += [
+        f"\n💰 Баланс: {fmt(wallet.balance)} ⭐\n",
+        "⚠️ Награда начисляется только после успешной проверки выполненных заданий.",
+    ]
     await message.answer(
-        f"⭐ <b>+{fmt(REF_REWARD)}⭐ за каждого друга</b>\n\n"
-        f"🔗 <code>{link}</code>\n\n"
-        f"Друг засчитывается, когда подпишется на каналы{ref_tasks_note()}.{notes_text}\n\n"
-        f"👥 Друзей засчитано: <b>{stats.invited_counted}</b>"
-        + (f"\n⏳ Ещё выполняют условия: <b>{stats.invited_waiting}</b>" if stats.invited_waiting else "")
-        + (f"\n🚫 Не засчитано (похоже на накрутку): <b>{stats.invited_fraud}</b>" if stats.invited_fraud else ""),
+        "\n".join(lines),
         reply_markup=kb(
+            [btn("🔗 Отправить ссылку друзьям", url=share_url(link), style="success")],
             [btn("📋 Копировать ссылку", copy=link, style="primary")],
-            [btn("📤 Отправить друзьям", url=share_url(link), style="success")],
         ),
     )
 
