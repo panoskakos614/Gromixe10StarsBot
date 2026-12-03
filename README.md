@@ -63,7 +63,14 @@
 | Переменная | Что это |
 |---|---|
 | `CHANNEL_URL` | ссылка на основной канал (нужна только для приватного) |
+| `FLOWLY_API_KEY` | ключ Flowly (@FlowlyServiceBot / flowly.guru → карточка бота → «Интеграция»). Пусто = Flowly выключен |
+| `FLOWLY_TASKS` | спонсоры Flowly как задания в «Заданиях», когда своих заданий нет (true) |
+| `FLOWLY_TASK_REWARD` | награда человеку за 1 задание Flowly, ⭐ (0.25) |
+| `FLOWLY_OP` | ещё и обязательная подписка Flowly при входе в бот (false — Flowly только в заданиях) |
+| `FLOWLY_OFFERS` | сколько каналов Flowly показывать в ОП за раз, 1–10 (3). Нужно только при `FLOWLY_OP=true` |
 | `FLYER_API_KEY` | ключ Flyer для авто-ОП (@FlyerServiceBot → Интеграция). Пусто = Flyer выключен |
+| `FLYER_TASKS` | показывать задания Flyer в «Заданиях», когда своих нет (true) |
+| `FLYER_TASK_REWARD` | награда человеку за 1 задание Flyer, ⭐ (0.25) |
 | `REF_REWARD` | награда за друга, ⭐ (1) |
 | `REF_TASKS_REQUIRED` | сколько заданий должен сделать друг, чтобы засчитаться (5, 0 = не нужно) |
 | `BONUS_REWARD` | бонус дня за ссылку в профиле, ⭐ (0.5) |
@@ -83,7 +90,12 @@
 | `TASKS_PER_10_MIN` | лимит заданий за 10 минут (30, 0 = без лимита) |
 | `MAX_REFS_PER_HOUR` | лимит засчитанных друзей в час (20, 0 = без лимита) |
 | `ONLY_NEW_SUBSCRIBERS` | не засчитывать тех, кто уже был подписан (true) |
-| `REQUIRE_USERNAME` | засчитывать друзей только с username (false) |
+| `REQUIRE_USERNAME` | не засчитывать друзей без username (true) |
+| `REF_FILTER_NEW` | не засчитывать слишком новые аккаунты (true) |
+| `NEW_ACCOUNT_DAYS` | сколько дней аккаунт считается новым (30) |
+| `NEW_IDS_PER_DAY` | сколько ID Telegram выдаёт в день, для оценки возраста (2500000) |
+| `REF_FILTER_LANG` | не засчитывать друзей с языком «дешёвых» стран (true) |
+| `BLOCKED_LANGS` | эти языки через запятую (hi,bn,ur,ne,si,ta,te,mr,gu,pa,ml,kn,id,ms,vi,tl,fil,my,km,lo,fa,ps,ar,am,so,sw,ha,yo,ig) |
 | `SUPPORT_CONTACT` | контакт по оплате, команда /paysupport (@ewiqc) |
 | `PAYOUTS_URL` | ссылка на канал выплат (https://t.me/Gromix10Stars, пусто = не показывать) |
 | `PAYOUTS_CHANNEL` | куда постить выплаты (@Gromix10Stars, `off` = не постить) |
@@ -91,6 +103,7 @@
 | `GAMES_ENABLED` | игры включены (true) |
 | `GAME_MIN_BET` | минимальная ставка, ⭐ (0.5) |
 | `GAME_MAX_BET` | максимальная ставка, ⭐ (25) |
+| `FREE_SPIN_BET` | бесплатный спин в слотах раз в сутки, ставка за счёт бота, ⭐ (0.25; 0 = выкл) |
 | `BOT_START_DATE` | дата старта для «Информации», например 17.11.2026 |
 | `CUSTOM_EMOJI` | премиум-эмодзи (удобнее настроить в боте командой `/emoji`) |
 
@@ -103,6 +116,8 @@
 - `/setlimit`, `/delchannel` — лимит / удалить канал ОП
 - `/check 5 100` — чек на 5 ⭐ на 100 активаций; `/checks`, `/delcheck`
 - `/addbalance`, `/refund`, `/ban`, `/unban`, `/trust`, `/user` — работа с пользователями
+- `/filters` — фильтры друзей (или кнопка 🛡 в /admin); `/setlangs hi,bn,id`, `/setnewid 8000000000` (0 — авто)
+- `/admin` → «🎮 Рассылка про игры» — готовая рассылка о новых выигрышах (сначала покажет, потом спросит)
 - `/economy`, `/ping`, `/emoji`
 
 ## Запуск на своём компьютере (по желанию)
