@@ -3,6 +3,7 @@
 
 Что умеет:
   • обязательная подписка на основной канал и каналы спонсоров (ОП) + авто-ОП от Flyer (FLYER_API_KEY)
+  • задания спонсоров Flyer и Flowly в разделе «Задания» (FLOWLY_API_KEY)
   • реферальная ссылка, награда в звёздах за друга
   • задания: подписаться на канал / запустить бота — за награду
   • ежедневный бонус за реф-ссылку в описании профиля (бот реально проверяет описание)
@@ -47,8 +48,12 @@
     REF_FILTER_LANG       не засчитывать друзей с языком «дешёвых» стран (true); список — BLOCKED_LANGS
                           (hi,bn,ur,id,vi,fa,ar,...). Всё это можно менять в админке: 🛡 Фильтры друзей
     SUPPORT_CONTACT       контакт для вопросов по оплате (по умолчанию @ewiqc)
-    FLOWLY_API_KEY        ключ Flowly (flowly.guru → карточка бота → Интеграция) — ещё одна ОП спонсоров;
-                          пусто — Flowly выключен. FLOWLY_OFFERS — сколько каналов показывать за раз (3)
+    FLOWLY_API_KEY        ключ Flowly (flowly.guru / @FlowlyServiceBot → карточка бота → Интеграция);
+                          пусто — Flowly выключен. Спонсоры Flowly показываются как задания в «Заданиях»
+    FLOWLY_TASKS          задания Flowly в разделе «Задания» (true)
+    FLOWLY_TASK_REWARD    награда человеку за 1 задание Flowly, ⭐ (0.25)
+    FLOWLY_OP             ещё и обязательная подписка Flowly при входе в бот (false — только задания).
+                          FLOWLY_OFFERS — сколько каналов показывать в ОП за раз (3)
     FLYER_API_KEY         ключ Flyer для автоматической ОП (@FlyerServiceBot → Интеграция; пусто — Flyer выключен)
     WITHDRAW_MIN_REFS     сколько друзей нужно пригласить, чтобы выводить звёзды (3, 0 = без условия).
                           Для вывода считаются все пришедшие по ссылке, даже без награды за них
@@ -363,8 +368,11 @@ try:
                                           "fa,ps,ar,am,so,sw,ha,yo,ig")
     SUPPORT_CONTACT = _env("SUPPORT_CONTACT", "@ewiqc") or "@ewiqc"
     FLYER_API_KEY = _env("FLYER_API_KEY")   # ключ Flyer (авто-ОП); пусто — Flyer выключен
-    FLOWLY_API_KEY = _env("FLOWLY_API_KEY")                      # ключ Flowly (ещё одна ОП); пусто — выключен
-    FLOWLY_OFFERS = min(10, max(1, _env_int("FLOWLY_OFFERS", 3)))  # сколько каналов Flowly показывать за раз
+    FLOWLY_API_KEY = _env("FLOWLY_API_KEY")                      # ключ Flowly; пусто — Flowly выключен
+    FLOWLY_TASKS = _env_bool("FLOWLY_TASKS", True)               # задания Flowly в разделе «Задания»
+    FLOWLY_TASK_REWARD = _env_money("FLOWLY_TASK_REWARD", 0.25)  # награда за 1 задание Flowly, ⭐
+    FLOWLY_OP = _env_bool("FLOWLY_OP", False)                    # ОП Flowly при входе (false — только задания)
+    FLOWLY_OFFERS = min(10, max(1, _env_int("FLOWLY_OFFERS", 3)))  # сколько каналов Flowly показывать в ОП
     FLYER_TASKS = _env_bool("FLYER_TASKS", True)                 # задания Flyer в разделе «Задания»
     FLYER_TASK_REWARD = _env_money("FLYER_TASK_REWARD", 0.25)    # награда за 1 задание Flyer, ⭐
     WITHDRAW_MIN_REFS = max(0, _env_int("WITHDRAW_MIN_REFS", 3))
@@ -626,7 +634,7 @@ class GameRound(Base):
 
 
 class FlyerTaskDone(Base):
-    """Выполненные задания Flyer: одно задание (signature) — одна награда человеку."""
+    """Выполненные задания спонсоров Flyer и Flowly (signature «flowly:ID»): одно задание — одна награда."""
     __tablename__ = "flyer_tasks_done"
     __table_args__ = (UniqueConstraint("user_id", "signature", name="uq_flyer_tasks_done_user_sig"),)
 
@@ -1011,6 +1019,14 @@ async def flyer_tasks_total() -> int:
     """Сколько звёзд выдано за задания Flyer (сотые ⭐) — для экономики."""
     async with Session() as session:
         return int(await session.scalar(select(func.coalesce(func.sum(FlyerTaskDone.reward), 0))) or 0)
+
+
+async def done_task_signatures(user_id: int, prefix: str) -> set[str]:
+    """Какие задания спонсоров (Flowly — prefix «flowly:») человек уже выполнил."""
+    async with Session() as session:
+        rows = await session.scalars(select(FlyerTaskDone.signature).where(
+            FlyerTaskDone.user_id == user_id, FlyerTaskDone.signature.like(prefix + "%")))
+        return set(rows)
 
 
 async def record_flyer_task(user_id: int, signature: str, reward: int) -> bool:
@@ -3098,7 +3114,7 @@ async def flyer_close() -> None:
 
 
 # ============================================================================
-# FLOWLY: Flowly — ещё одна обязательная подписка (ОП) от рекламного сервиса Flowly (flowly.guru).
+# FLOWLY: Flowly (flowly.guru) — спонсоры как задания в «Заданиях» (и, если FLOWLY_OP=true, ещё и как ОП).
 # ============================================================================
 
 FLOWLY_URL = "https://flowly.guru/api/v1"
@@ -3180,7 +3196,7 @@ async def flowly_offers(bot: Bot, tg_user: TgUser) -> list[dict] | None:
 
 async def flowly_check(bot: Bot, tg_user: TgUser, use_cache: bool = True, send: bool = True) -> bool:
     """True — можно пускать дальше. False — есть каналы Flowly (бот уже прислал их человеку)."""
-    if not FLOWLY_API_KEY or tg_user.is_bot:
+    if not FLOWLY_API_KEY or not FLOWLY_OP or tg_user.is_bot:   # по умолчанию ОП Flowly выключена
         return True
     now = time.monotonic()
     if use_cache and _flowly_passed.get(tg_user.id, 0) > now:
@@ -3224,12 +3240,82 @@ async def flowly_startup(bot: Bot) -> None:
                                  f"{escape(str(data))[:300]}\n\nПроверь FLOWLY_API_KEY в Railway → Variables.")
         return
     if isinstance(data, dict):
-        log.info("Flowly подключён: заработано ботом %s %s", data.get("earned_by_bot"), data.get("currency", ""))
+        log.info("Flowly подключён (%s): заработано ботом %s %s",
+                 ("задания" if FLOWLY_TASKS else "") + (" + ОП" if FLOWLY_OP else ""),
+                 data.get("earned_by_bot"), data.get("currency", ""))
 
 
 async def flowly_close() -> None:
     if _flowly_session is not None and not _flowly_session.closed:
         await _flowly_session.close()
+
+
+# ---------- Задания Flowly (раздел «Задания», когда своих заданий нет) ----------
+
+FLOWLY_TASKS_CACHE = 60                        # список заданий человека держим минуту
+_flowly_tasks_cache: dict[int, tuple[float, list[dict]]] = {}
+
+
+def flowly_tasks_enabled() -> bool:
+    return bool(FLOWLY_API_KEY) and FLOWLY_TASKS
+
+
+async def flowly_get_tasks(bot: Bot, user_id: int, lang: str | None = None, is_premium: bool = False) -> list[dict]:
+    """Невыполненные задания Flowly для человека. Любая ошибка — пустой список (бот работает дальше)."""
+    global _flowly_paused_until
+    if not flowly_tasks_enabled():
+        return []
+    now = time.monotonic()
+    cached = _flowly_tasks_cache.get(user_id)
+    if cached and cached[0] > now:
+        return cached[1]
+    if _flowly_paused_until > now:
+        return []
+    body = {"tg_user_id": user_id, "lang": (lang or "ru").split("-")[0],
+            "is_premium": bool(is_premium), "offers_limit": 10}
+    try:
+        status, result = await _flowly_post("offers", body)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("Flowly /offers (задания) не ответил: %s", e)
+        _flowly_paused_until = now + FLOWLY_PAUSE
+        return []
+    if status >= 400:
+        log.warning("Flowly /offers (задания): HTTP %s %s", status, result)
+        if status == 401:
+            await _flowly_alert(bot, "⚠️ <b>Flowly: ключ не принят (401).</b>\n\nПроверь FLOWLY_API_KEY в Railway → "
+                                     "Variables и что площадка в Flowly активна (не приостановлена). "
+                                     "Пока задания Flowly не показываются.")
+        return []
+    tasks = []
+    if result.get("status") == "not_ok":
+        tasks = [o for o in result.get("offers") or []
+                 if isinstance(o, dict) and o.get("offer_id") is not None and not o.get("subscribed")
+                 and str(o.get("link", "")).startswith("http")]
+    if len(_flowly_tasks_cache) > 20_000:
+        _flowly_tasks_cache.clear()
+    _flowly_tasks_cache[user_id] = (now + FLOWLY_TASKS_CACHE, tasks)
+    return tasks
+
+
+def flowly_forget_tasks(user_id: int) -> None:
+    _flowly_tasks_cache.pop(user_id, None)
+
+
+async def flowly_check_offer(user_id: int, offer_id) -> str | None:
+    """Выполнено ли задание Flowly: subscribed / not_subscribed / offer_unavailable. None — Flowly не ответил."""
+    if not FLOWLY_API_KEY:
+        return None
+    try:
+        status, result = await _flowly_post("check", {"tg_user_id": user_id, "offer_id": offer_id})
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("Flowly /check не ответил: %s", e)
+        return None
+    if status in (404, 409):
+        return "offer_unavailable"
+    if status >= 400:
+        log.warning("Flowly /check: HTTP %s %s", status, result)
+        return None
+    return str(result.get("status") or "") or None
 
 
 # ============================================================================
@@ -3757,7 +3843,7 @@ def economy_text(e: Economy, checks: int = 0, flyer: int = 0) -> str:
         + (f"Бонусы к пополнениям (ушли в задания): {signed(-e.topup_bonus_spent)}⭐ "
            f"(выдано всего {fmt(e.topup_bonus_given)}⭐)\n" if e.topup_bonus_given or e.topup_bonus_spent else "")
         + (f"Чеки: {signed(-checks)}⭐\n" if checks else "")
-        + (f"Задания Flyer (Flyer платит тебе отдельно): {signed(-flyer)}⭐\n" if flyer else "")
+        + (f"Задания спонсоров Flyer/Flowly (сервисы платят тебе отдельно): {signed(-flyer)}⭐\n" if flyer else "")
         + f"Ручные начисления и прочее: {signed(e.other + checks + flyer)}⭐\n\n"
         "<b>Настройки</b>\n"
         f"Подписчик: заказчик платит {fmt(SUB_TASK_PRICE)}⭐, исполнитель получает {fmt(SUB_TASK_REWARD)}⭐\n"
@@ -4019,9 +4105,56 @@ async def flyer_task_card(bot: Bot, user_id: int) -> tuple[str, InlineKeyboardMa
     return text_, kb(*rows)
 
 
-async def show_task(bot: Bot, user_id: int, call: CallbackQuery | None = None, prefix: str = "") -> None:
+# Задания Flowly: что сейчас показано человеку и что он пропустил (в памяти)
+flowly_shown: dict[int, dict] = {}
+flowly_skipped: dict[int, set[str]] = {}
+
+
+def flowly_sig(offer: dict) -> str:
+    return f"flowly:{offer.get('offer_id')}"   # хранится в той же таблице, что и задания Flyer
+
+
+async def flowly_task_card(bot: Bot, user_id: int, tg_user: TgUser | None = None) -> tuple[str, InlineKeyboardMarkup] | None:
+    if not flowly_tasks_enabled():
+        return None
+    lang = tg_user.language_code if tg_user else None
+    premium = bool(tg_user.is_premium) if tg_user else False
+    offers = await flowly_get_tasks(bot, user_id, lang, premium)
+    if not offers:
+        return None
+    skipped = flowly_skipped.get(user_id, set())
+    done = await done_task_signatures(user_id, "flowly:")
+    offers = [o for o in offers if flowly_sig(o) not in skipped and flowly_sig(o) not in done]
+    if not offers:
+        return None
+    offer = offers[0]
+    flowly_shown[user_id] = offer
+    name = escape(str(offer.get("name") or "")[:60])
+    kind = offer.get("type")
+    if kind == "bot":
+        action, button = f"Запусти бота <b>{name}</b>" if name else "Запусти бота", "🤖 Открыть бота"
+    elif kind == "resource":
+        action, button = f"Перейди на <b>{name}</b>" if name else "Перейди по ссылке", "🔗 Перейти"
+    else:
+        action, button = f"Подпишись на <b>{name}</b>" if name else "Подпишись на канал", "📢 Открыть канал"
+    text_ = (
+        f"🎯 Задание от спонсора: {action}, потом нажми «Проверить»\n"
+        f"Награда: <b>+{fmt(FLOWLY_TASK_REWARD)}⭐</b>\n"
+        "<i>Не отписывайся, иначе задание не засчитается.</i>"
+    )
+    markup = kb(
+        [btn(button, url=offer["link"], style="primary")],
+        [btn("✅ Проверить", "wdone", style="success"), btn("⏭ Пропустить", "wskip", style="danger")],
+    )
+    return text_, markup
+
+
+async def show_task(bot: Bot, user_id: int, call: CallbackQuery | None = None, prefix: str = "",
+                    tg_user: TgUser | None = None) -> None:
     task = await find_next_task(bot, user_id)
     flyer_card = await flyer_task_card(bot, user_id) if task is None else None
+    if task is None and flyer_card is None:
+        flyer_card = await flowly_task_card(bot, user_id, tg_user or (call.from_user if call else None))
     if task is None and flyer_card is not None:
         text_, markup = prefix + flyer_card[0], flyer_card[1]
     elif task is None:
@@ -4191,7 +4324,7 @@ async def tasks_screen(message: Message, bot: Bot, state: FSMContext) -> None:
     if not await gate_message(message, bot):
         return
     await register_user(message.from_user, None, was_member=True)
-    await show_task(bot, message.from_user.id)
+    await show_task(bot, message.from_user.id, tg_user=message.from_user)
 
 
 @user_router.message(menu_button(BTN_BONUS))
@@ -4663,6 +4796,53 @@ async def flyer_task_skip(call: CallbackQuery, bot: Bot) -> None:
     await show_task(bot, call.from_user.id, call)
 
 
+@user_router.callback_query(F.data == "wdone")
+async def flowly_task_confirm(call: CallbackQuery, bot: Bot) -> None:
+    """Кнопка «✅ Проверить» под заданием Flowly."""
+    if not await gate_callback(call, bot):
+        return
+    user_id = call.from_user.id
+    offer = flowly_shown.get(user_id)
+    if offer is None:
+        await call.answer("Это задание уже недоступно")
+        await show_task(bot, user_id, call)
+        return
+    status = await flowly_check_offer(user_id, offer["offer_id"])
+    if status is None:
+        await call.answer("Не получилось проверить задание. Попробуй через минуту.", show_alert=True)
+        return
+    if status == "offer_unavailable":
+        flowly_shown.pop(user_id, None)
+        flowly_forget_tasks(user_id)
+        flowly_skipped.setdefault(user_id, set()).add(flowly_sig(offer))
+        await call.answer("Это задание закончилось — вот следующее", show_alert=True)
+        await show_task(bot, user_id, call)
+        return
+    if status != "subscribed":
+        await call.answer("Задание ещё не выполнено 🙁\nВыполни его и нажми «Проверить» ещё раз.", show_alert=True)
+        return
+    flowly_shown.pop(user_id, None)
+    flowly_forget_tasks(user_id)
+    if await record_flyer_task(user_id, flowly_sig(offer), FLOWLY_TASK_REWARD):
+        await call.answer(f"+{fmt(FLOWLY_TASK_REWARD)}⭐")
+        await try_credit(bot, call.from_user)
+    else:
+        await call.answer("За это задание награда уже получена")
+    await show_task(bot, user_id, call)
+
+
+@user_router.callback_query(F.data == "wskip")
+async def flowly_task_skip(call: CallbackQuery, bot: Bot) -> None:
+    offer = flowly_shown.pop(call.from_user.id, None)
+    if offer is not None:
+        skipped = flowly_skipped.setdefault(call.from_user.id, set())
+        if len(skipped) > 200:
+            skipped.clear()
+        skipped.add(flowly_sig(offer))
+    await call.answer()
+    await show_task(bot, call.from_user.id, call)
+
+
 # ---------- Задания: свои (заказчик) ----------
 
 @user_router.callback_query(F.data == "mytasks")
@@ -5029,7 +5209,8 @@ async def bot_task_forward(message: Message, bot: Bot) -> None:
         return
     await after_task_done(bot, task, finished)
     await try_credit(bot, message.from_user)
-    await show_task(bot, message.from_user.id, prefix=f"✅ Засчитано: <b>+{fmt(task.reward)}⭐</b>\n\n")
+    await show_task(bot, message.from_user.id, prefix=f"✅ Засчитано: <b>+{fmt(task.reward)}⭐</b>\n\n",
+                    tg_user=message.from_user)
 
 
 # ---------- Информация ----------
