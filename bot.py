@@ -3514,6 +3514,7 @@ async def cmd_terms(message: Message) -> None:
     rules += ["За ботов, фермы и мультиаккаунты ничего не начисляется, за накрутку — бан без выплаты.",
               "Вывод — по заявке, после проверки администратором"
               + (f", комиссия {WITHDRAW_FEE_PERCENT}%." if WITHDRAW_FEE_PERCENT else "."),
+              "🌍 Выводим только пользователям из стран СНГ. Вне СНГ вывод не делаем.",
               "Вопросы по оплате — /paysupport."]
     await message.answer("📜 <b>Правила</b>\n\n" + "\n".join(f"{i}. {r}" for i, r in enumerate(rules, 1)))
 
@@ -4237,6 +4238,7 @@ async def withdraw_view(bot: Bot, user_id: int) -> tuple[str, InlineKeyboardMark
         + (f"Ожидают выплаты: {fmt(wallet.pending)}⭐\n" if wallet.pending else "")
         + f"\n{fee_line}"
         "Выплата — подарком или переводом после проверки, обычно до суток.\n"
+        "🌍 Выводим только в страны СНГ.\n"
         "Выбери сумму 👇"
     )
     return text_, kb(*[options[i:i + 2] for i in range(0, len(options), 2)])
