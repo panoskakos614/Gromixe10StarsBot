@@ -24,7 +24,7 @@
                           если к сервису не подключён Volume)
   Необязательные (в скобках — значение по умолчанию):
     CHANNEL_URL           ссылка на основной канал (нужна только для приватного)
-    REF_REWARD            награда за приглашённого друга, ⭐ (1)
+    REF_REWARD            награда за приглашённого друга, ⭐ (3)
     BONUS_REWARD          ежедневный бонус за ссылку в профиле, ⭐ (0.5)
     SUB_TASK_PRICE        сколько платит заказчик за 1 подписчика, ⭐ (1)
     SUB_TASK_REWARD       сколько получает исполнитель за подписку, ⭐ (0.5)
@@ -340,7 +340,7 @@ try:
 
     DATABASE_URL = _normalize_db_url(_env("DATABASE_URL") or _default_db_url())
 
-    REF_REWARD = _env_money("REF_REWARD", 1)
+    REF_REWARD = _env_money("REF_REWARD", 3)
     BONUS_REWARD = _env_money("BONUS_REWARD", 0.5)
     SUB_TASK_PRICE = _env_money("SUB_TASK_PRICE", 1)
     SUB_TASK_REWARD = _env_money("SUB_TASK_REWARD", 0.5)
