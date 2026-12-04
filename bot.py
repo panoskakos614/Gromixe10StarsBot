@@ -61,7 +61,7 @@
     PAYOUTS_CHANNEL       куда бот постит подтверждённые выплаты: @канал или -100... (@Gromix10Stars, off — не постить).
                           Бот должен быть админом этого канала с правом «Публикация сообщений»
     CHAT_URL              ссылка на чат бота (https://t.me/ChatGromix10Stars, пусто — не показывать)
-    REF_TASKS_REQUIRED    сколько заданий должен выполнить друг, чтобы засчитаться (5, 0 = не нужно)
+    REF_TASKS_REQUIRED    сколько заданий должен выполнить друг, чтобы засчитаться (0 = сразу, без заданий)
     GAMES_ENABLED         игры на баланс включены (true)
     GAME_MIN_BET          минимальная ставка в играх, ⭐ (0.5)
     GAME_MAX_BET          максимальная ставка в играх, ⭐ (25)
@@ -385,7 +385,7 @@ try:
         if _url and not re.fullmatch(r"https?://\S+", _url):
             raise ConfigError(f"{_name}: нужна ссылка вида https://t.me/..., а сейчас «{_url}»")
     CUSTOM_EMOJI = _parse_custom_emoji(_env("CUSTOM_EMOJI"))
-    REF_TASKS_REQUIRED = max(0, _env_int("REF_TASKS_REQUIRED", 5))
+    REF_TASKS_REQUIRED = max(0, _env_int("REF_TASKS_REQUIRED", 0))
     GAMES_ENABLED = _env_bool("GAMES_ENABLED", True)
     GAME_MIN_BET = _env_money("GAME_MIN_BET", 0.5)
     FREE_SPIN_BET = _env_money("FREE_SPIN_BET", 0.25)   # бесплатный спин в слотах раз в сутки (ставка за счёт бота; 0 — выкл)
@@ -3848,9 +3848,10 @@ def economy_text(e: Economy, checks: int = 0, flyer: int = 0) -> str:
         "<b>Настройки</b>\n"
         f"Подписчик: заказчик платит {fmt(SUB_TASK_PRICE)}⭐, исполнитель получает {fmt(SUB_TASK_REWARD)}⭐\n"
         f"Запуск бота: {fmt(BOT_TASK_PRICE)}⭐ → {fmt(BOT_TASK_REWARD)}⭐\n"
-        f"Друг: +{fmt(REF_REWARD)}⭐ после {REF_TASKS_REQUIRED} заданий "
-        f"(бот на них зарабатывает от {fmt(ref_margin())}⭐)\n"
-        f"Бонус дня: {fmt(BONUS_REWARD)}⭐ · комиссия за вывод: {WITHDRAW_FEE_PERCENT}%\n"
+        + (f"Друг: +{fmt(REF_REWARD)}⭐ после {REF_TASKS_REQUIRED} заданий "
+           f"(бот на них зарабатывает от {fmt(ref_margin())}⭐)\n" if REF_TASKS_REQUIRED > 0
+           else f"Друг: +{fmt(REF_REWARD)}⭐ сразу, без заданий (бот на нём не зарабатывает)\n")
+        + f"Бонус дня: {fmt(BONUS_REWARD)}⭐ · комиссия за вывод: {WITHDRAW_FEE_PERCENT}%\n"
         f"Бонус к пополнению: "
         + (", ".join(f"от {m}⭐ +{p}%" for m, p in TOPUP_BONUS) + " (только на задания)\n" if TOPUP_BONUS
            else "выключен\n")
